@@ -1,0 +1,15 @@
+.{
+    .name = .wiskdb,
+    .version = "0.1.0",
+    .fingerprint = 0xace20c8274ffc853,
+    .minimum_zig_version = "0.14.1",
+    .dependencies = .{},
+    .paths = .{
+        "build.zig",
+        "build.zig.zon",
+        "src",
+        "examples",
+        "README.md",
+        "LICENSE",
+    },
+}
