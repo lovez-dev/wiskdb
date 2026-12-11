@@ -136,6 +136,29 @@ pub fn scanWithOptions(db: *Db, options: ScanOptions) ![]ScanItem {
     return scanCaptured(&view, db, options);
 }
 
+/// Stack storage handles common sizes; unusually large groups retain their
+/// heap capacity until the scan ends. Returned slices borrow this stable owner.
+fn ScanScratch(comptime stack_capacity: usize) type {
+    return struct {
+        stack: [stack_capacity]u8 = undefined,
+        heap: std.ArrayListUnmanaged(u8) = .empty,
+
+        fn copy(self: *@This(), allocator: std.mem.Allocator, bytes: []const u8) ![]const u8 {
+            if (bytes.len <= self.stack.len) {
+                @memcpy(self.stack[0..bytes.len], bytes);
+                return self.stack[0..bytes.len];
+            }
+            self.heap.clearRetainingCapacity();
+            try self.heap.appendSlice(allocator, bytes);
+            return self.heap.items;
+        }
+
+        fn deinit(self: *@This(), allocator: std.mem.Allocator) void {
+            self.heap.deinit(allocator);
+        }
+    };
+}
+
 fn scanCaptured(view: *View, db: *Db, options: ScanOptions) ![]ScanItem {
     if (options.start) |start| {
         if (options.end) |end| {
@@ -178,6 +201,9 @@ fn scanCaptured(view: *View, db: *Db, options: ScanOptions) ![]ScanItem {
         }
     }
 
+    // The encoded bound is immutable and shared by all synchronous SST seeks.
+    var seek_target: std.ArrayListUnmanaged(u8) = .empty;
+    defer seek_target.deinit(db.internal_allocator);
     for (version.by_level.values()) |files| {
         for (files.items) |file| {
             if (file.min_seq > view.pin.snapshot) {
@@ -199,16 +225,20 @@ fn scanCaptured(view: *View, db: *Db, options: ScanOptions) ![]ScanItem {
                 .sst = if (options.limit != 0)
                     tr.TableReader.TableIter.initCached(&holder.data)
                 else
-                    tr.TableReader.TableIter.init(&holder.data),
+                    tr.TableReader.TableIter.initCacheLookup(&holder.data),
                 .holder = holder,
             };
             count += 1;
             const it = &source.sst.?;
             const bound = if (options.reverse) options.end else options.start;
             if (bound) |user| {
-                const target = try db.internal_allocator.alloc(u8, user.len + ik.suffix_len);
-                defer db.internal_allocator.free(target);
-                _ = try ik.encode(user, std.math.maxInt(u64), .put, target);
+                if (seek_target.items.len == 0) {
+                    const len = std.math.add(usize, user.len, ik.suffix_len) catch
+                        return error.OutOfMemory;
+                    try seek_target.resize(db.internal_allocator, len);
+                    _ = try ik.encode(user, std.math.maxInt(u64), .put, seek_target.items);
+                }
+                const target = seek_target.items;
                 if (options.reverse) {
                     try it.seekBefore(target);
                 } else {
@@ -222,6 +252,11 @@ fn scanCaptured(view: *View, db: *Db, options: ScanOptions) ![]ScanItem {
             source.refresh();
         }
     }
+
+    var user_scratch: ScanScratch(256) = .{};
+    defer user_scratch.deinit(db.internal_allocator);
+    var winner_scratch: ScanScratch(1024) = .{};
+    defer winner_scratch.deinit(db.internal_allocator);
 
     var out: std.ArrayListUnmanaged(ScanItem) = .empty;
     errdefer {
@@ -262,12 +297,11 @@ fn scanCaptured(view: *View, db: *Db, options: ScanOptions) ![]ScanItem {
             }
         }
 
-        // Iterators rebuild keys and release blocks when advancing. Own only
-        // this user group and its current winner across those moves.
-        const user = try db.internal_allocator.dupe(u8, decoded.user);
-        defer db.internal_allocator.free(user);
-        var winner: std.ArrayListUnmanaged(u8) = .empty;
-        defer winner.deinit(db.internal_allocator);
+        // Iterators rebuild keys and release blocks when advancing. Copy the
+        // group key and every winning value before moving its source; reuse
+        // storage across groups without lending it to caller-owned results.
+        const user = try user_scratch.copy(db.internal_allocator, decoded.user);
+        var winner: []const u8 = &.{};
         var best_seq: u64 = 0;
         var best_deleted = false;
         var have_best = false;
@@ -283,10 +317,10 @@ fn scanCaptured(view: *View, db: *Db, options: ScanOptions) ![]ScanItem {
                 {
                     best_seq = item.seq;
                     best_deleted = item.kind == .delete;
-                    winner.clearRetainingCapacity();
-                    if (!best_deleted) {
-                        try winner.appendSlice(db.internal_allocator, source.value);
-                    }
+                    winner = if (best_deleted)
+                        &.{}
+                    else
+                        try winner_scratch.copy(db.internal_allocator, source.value);
                     have_best = true;
                 }
                 try source.move(options.reverse);
@@ -296,7 +330,7 @@ fn scanCaptured(view: *View, db: *Db, options: ScanOptions) ![]ScanItem {
         if (have_best and !best_deleted) {
             const key = try db.allocator.dupe(u8, user);
             errdefer db.allocator.free(key);
-            const value = try db.valueFromIvAlloc(winner.items, user, db.allocator);
+            const value = try db.valueFromIvAlloc(winner, user, db.allocator);
             errdefer db.allocator.free(value);
             try out.append(db.allocator, .{ .key = key, .value = value });
             if (options.limit != 0 and out.items.len >= options.limit) {
@@ -464,7 +498,7 @@ test "scan options: reverse limit visits only final SST blocks" {
     try std.testing.expect(read < file.file_size / 2);
 }
 
-test "scan options: limited pages reuse cached blocks while unlimited scans bypass" {
+test "scan options: limited pages and unlimited scans reuse cached blocks" {
     var tmp = std.testing.tmpDir(.{ .iterate = true });
     defer tmp.cleanup();
     var db = try Db.open(
@@ -498,11 +532,21 @@ test "scan options: limited pages reuse cached blocks while unlimited scans bypa
         try std.testing.expect(after.data_cache_hits > before.data_cache_hits);
     }
 
-    const before = db.readStats().data_block_reads;
+    // Warm every block with point reads, then exercise the public unlimited
+    // scan path. Cache misses/admission are covered by the TableIter tests.
+    for (0..200) |i| {
+        var key: [16]u8 = undefined;
+        const value = (try db.get(try std.fmt.bufPrint(&key, "key{d:0>4}", .{i}))).?;
+        defer db.allocator.free(value);
+        try std.testing.expectEqualStrings("value", value);
+    }
+    const before = db.readStats();
     const all = try db.scan(null, null);
     defer db.freeScan(all);
+    const after = db.readStats();
     try std.testing.expectEqual(@as(usize, 200), all.len);
-    try std.testing.expect(db.readStats().data_block_reads > before);
+    try std.testing.expectEqual(before.data_block_reads, after.data_block_reads);
+    try std.testing.expect(after.data_cache_hits > before.data_cache_hits);
 }
 
 test "scan bounds: long boundaries and changing group sizes preserve snapshots through allocation failures" {
@@ -516,6 +560,7 @@ test "scan bounds: long boundaries and changing group sizes preserve snapshots t
         .{
             .durability = .async,
             .automatic_gc = false,
+            .value_threshold = 2048,
         },
     );
     defer db.deinit();
@@ -524,8 +569,8 @@ test "scan bounds: long boundaries and changing group sizes preserve snapshots t
     const b: [1024]u8 = @splat('b');
     const c: [300]u8 = @splat('c');
     const end: [1024]u8 = @splat('z');
-    const large: [600]u8 = @splat('v');
-    const medium: [300]u8 = @splat('m');
+    const large: [1500]u8 = @splat('v');
+    const medium: [1003]u8 = @splat('m');
     try db.put(&a, &medium);
     try db.put(&b, &large);
     try db.put(&c, "deleted");
@@ -543,17 +588,26 @@ test "scan bounds: long boundaries and changing group sizes preserve snapshots t
 
     const probe = struct {
         fn run(
-            internal_allocator: std.mem.Allocator,
+            scan_allocator: std.mem.Allocator,
             target_db: *Db,
             captured: *View,
             start: []const u8,
             finish: []const u8,
             second: []const u8,
             reverse: bool,
+            fail_results: bool,
         ) !void {
-            const saved = target_db.internal_allocator;
-            target_db.internal_allocator = internal_allocator;
-            defer target_db.internal_allocator = saved;
+            const saved_internal = target_db.internal_allocator;
+            const saved_results = target_db.allocator;
+            if (fail_results) {
+                target_db.allocator = scan_allocator;
+            } else {
+                target_db.internal_allocator = scan_allocator;
+            }
+            defer {
+                target_db.internal_allocator = saved_internal;
+                target_db.allocator = saved_results;
+            }
             const rows = try scanCaptured(captured, target_db, .{
                 .start = start,
                 .end = finish,
@@ -567,7 +621,7 @@ test "scan bounds: long boundaries and changing group sizes preserve snapshots t
                 try std.testing.expectEqualStrings(expected_keys[index], row.key);
                 switch (index) {
                     0 => {
-                        try std.testing.expectEqual(@as(usize, 300), row.value.len);
+                        try std.testing.expectEqual(@as(usize, 1003), row.value.len);
                         for (row.value) |byte| {
                             try std.testing.expectEqual(@as(u8, 'm'), byte);
                         }
@@ -575,7 +629,7 @@ test "scan bounds: long boundaries and changing group sizes preserve snapshots t
                     1 => try std.testing.expectEqualStrings("captured", row.value),
                     2 => try std.testing.expectEqualStrings("unchanged", row.value),
                     3 => {
-                        try std.testing.expectEqual(@as(usize, 600), row.value.len);
+                        try std.testing.expectEqual(@as(usize, 1500), row.value.len);
                         for (row.value) |byte| {
                             try std.testing.expectEqual(@as(u8, 'v'), byte);
                         }
@@ -586,11 +640,72 @@ test "scan bounds: long boundaries and changing group sizes preserve snapshots t
         }
     };
     for ([_]bool{ false, true }) |reverse| {
-        try std.testing.checkAllAllocationFailures(
-            allocator,
-            probe.run,
-            .{ &db, &view, &a, &end, &b, reverse },
-        );
+        for ([_]bool{ false, true }) |fail_results| {
+            try std.testing.checkAllAllocationFailures(
+                allocator,
+                probe.run,
+                .{ &db, &view, &a, &end, &b, reverse, fail_results },
+            );
+        }
         try std.testing.expectEqual(@as(u32, 1), db.active_reads.load(.acquire));
+    }
+}
+
+test "scan scratch: temporary allocations stay constant across short and oversized rows" {
+    for ([_]bool{ false, true }) |oversized| {
+        var tmp = std.testing.tmpDir(.{ .iterate = true });
+        defer tmp.cleanup();
+        var db = try Db.open(
+            std.testing.allocator,
+            Io{ .backend = std.testing.io },
+            tmp.dir,
+            .{
+                .durability = .async,
+                .automatic_gc = false,
+                .value_threshold = 2048,
+            },
+        );
+        defer db.deinit();
+
+        var key: [300]u8 = @splat('k');
+        const key_len: usize = if (oversized) key.len else 16;
+        const value: [1500]u8 = @splat('v');
+        const value_len: usize = if (oversized) value.len else 128;
+        for (0..64) |i| {
+            _ = try std.fmt.bufPrint(key[key_len - 4 .. key_len], "{d:0>4}", .{i});
+            try db.put(key[0..key_len], value[0..value_len]);
+        }
+
+        var view = try View.capture(&db);
+        defer view.deinit(&db);
+        const saved = db.internal_allocator;
+        defer db.internal_allocator = saved;
+        for ([_]bool{ false, true }) |reverse| {
+            var allocation_counts: [2]usize = undefined;
+            for ([_]usize{ 1, 64 }, 0..) |limit, pass| {
+                var tracking = std.testing.FailingAllocator.init(saved, .{});
+                db.internal_allocator = tracking.allocator();
+                const rows = try scanCaptured(&view, &db, .{
+                    .reverse = reverse,
+                    .limit = limit,
+                });
+                defer db.freeScan(rows);
+                db.internal_allocator = saved;
+
+                try std.testing.expectEqual(limit, rows.len);
+                for (rows, 0..) |row, i| {
+                    const index = if (reverse) 63 - i else i;
+                    _ = try std.fmt.bufPrint(key[key_len - 4 .. key_len], "{d:0>4}", .{index});
+                    try std.testing.expectEqualStrings(key[0..key_len], row.key);
+                    try std.testing.expectEqualStrings(value[0..value_len], row.value);
+                }
+                allocation_counts[pass] = tracking.allocations;
+                try std.testing.expectEqual(tracking.allocated_bytes, tracking.freed_bytes);
+            }
+            // Results retain their own allocator; only scan-temporary storage
+            // is counted. Once each size is encountered, further rows reuse it.
+            try std.testing.expectEqual(allocation_counts[0], allocation_counts[1]);
+            try std.testing.expect(allocation_counts[1] <= 3);
+        }
     }
 }

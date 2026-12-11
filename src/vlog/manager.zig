@@ -106,6 +106,36 @@ pub const Manager = struct {
         try holder.data.validateReadAt(offset, key_len, value_len);
     }
 
+    /// Pin once through validation, result allocation and copy. Byte-cache hits
+    /// observe the same immutable snapshot as readAtCached, while still passing
+    /// the file retirement gate; cache entries themselves never pin a file.
+    pub fn readValueTo(
+        self: *Manager,
+        io: Io,
+        file_id: u64,
+        offset: u64,
+        expected_key: []const u8,
+        value_len: usize,
+        target: @import("../util/read_target.zig").Target,
+        cache: ?*@import("../cache/block_cache.zig").BlockCache,
+        max_record_bytes: usize,
+    ) ![]const u8 {
+        const holder = self.acquireReader(file_id) catch |err| switch (err) {
+            error.FileNotFound => return error.VLogCorrupted,
+            else => return err,
+        };
+        defer holder.release();
+        _ = io;
+        return holder.data.readValueTo(
+            offset,
+            expected_key,
+            value_len,
+            target,
+            cache,
+            max_record_bytes,
+        );
+    }
+
     /// All reads pin a separate read-only handle, independent of writer rotation.
     pub fn readAt(
         self: *Manager,
@@ -473,6 +503,89 @@ test "manager preflight: reader pins release on success, corruption, and read fa
         error.FileClosing,
         m.validateReadAt(io, p.file_id, p.offset, 3, 5),
     );
+}
+
+test "manager value: result allocation keeps a reader pin and retirement gates cached hits" {
+    const DuringAllocation = struct {
+        manager: *Manager,
+        file_id: u64,
+        retirement_error: ?anyerror = null,
+
+        fn alloc(context: *anyopaque, _: usize, _: std.mem.Alignment, _: usize) ?[*]u8 {
+            const self: *@This() = @ptrCast(@alignCast(context));
+            self.manager.retire(self.file_id) catch |err| {
+                self.retirement_error = err;
+            };
+            return null;
+        }
+
+        fn allocator(self: *@This()) std.mem.Allocator {
+            return .{
+                .ptr = self,
+                .vtable = &.{
+                    .alloc = alloc,
+                    .resize = std.mem.Allocator.noResize,
+                    .remap = std.mem.Allocator.noRemap,
+                    .free = std.mem.Allocator.noFree,
+                },
+            };
+        }
+    };
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const a = std.testing.allocator;
+    const io = Io{ .backend = std.testing.io };
+    var m = try Manager.open(a, tmp.dir, io, 1, min_file_size);
+    defer m.close(io);
+    const p = try m.append(io, 1, 0, "key", "value", null);
+    var cache = @import("../cache/block_cache.zig").BlockCache.init(a, io, 4096);
+    defer cache.deinit();
+    var output: [5]u8 = undefined;
+    try std.testing.expectEqualStrings("value", try m.readValueTo(
+        io,
+        p.file_id,
+        p.offset,
+        "key",
+        5,
+        .{ .buffer = &output },
+        &cache,
+        8192,
+    ));
+    var during = DuringAllocation{ .manager = &m, .file_id = p.file_id };
+    try std.testing.expectError(error.OutOfMemory, m.readValueTo(
+        io,
+        p.file_id,
+        p.offset,
+        "key",
+        5,
+        .{ .allocator = during.allocator() },
+        &cache,
+        8192,
+    ));
+    try std.testing.expectEqual(error.FileBusy, during.retirement_error.?);
+    try std.testing.expectError(error.FileClosing, m.readValueTo(
+        io,
+        p.file_id,
+        p.offset,
+        "key",
+        5,
+        .{ .buffer = &output },
+        &cache,
+        8192,
+    ));
+    try m.retire(p.file_id);
+    try std.testing.expect(!m.hasReader(p.file_id));
+    try std.testing.expectError(error.VLogCorrupted, m.readValueTo(
+        io,
+        99,
+        0,
+        "key",
+        5,
+        .{ .buffer = &output },
+        &cache,
+        8192,
+    ));
+    try std.testing.expect(!m.hasReader(99));
 }
 
 test "manager preflight: missing referenced files are corruption and retirement still gates reads" {

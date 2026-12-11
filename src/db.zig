@@ -531,42 +531,16 @@ pub const Db = struct {
             return error.VLogCorrupted;
         }
 
-        // Stored lengths cannot drive allocations until the referenced record
-        // header and file extent have been checked without a payload buffer.
-        try self.vlog.validateReadAt(self.io, file_id, offset, expect_key.len, val_len);
-
-        // readAt sizes its buffers from the iv and the search key, and
-        // verifies header, payload and entry CRC on the way out.
-        // Short keys stay on the stack. Small records may be copied from the
-        // shared immutable-byte cache; large records read into caller storage.
-        var key_stack: [256]u8 = undefined;
-        const key_buf = if (expect_key.len <= key_stack.len)
-            key_stack[0..expect_key.len]
-        else
-            try self.internal_allocator.alloc(u8, expect_key.len);
-        defer {
-            if (expect_key.len > key_stack.len) {
-                self.internal_allocator.free(key_buf);
-            }
-        }
-
-        const out = try target.acquire(val_len);
-        errdefer target.release(out);
-        const r = try self.vlog.readAtCachedLimit(
+        return self.vlog.readValueTo(
             self.io,
             file_id,
             offset,
-            key_buf,
-            out,
+            expect_key,
+            val_len,
+            target,
             &self.tables.block_cache,
             self.options.vlog_cache_max_record_size,
         );
-
-        if (r.value.len != out.len or !std.mem.eql(u8, r.key, expect_key)) {
-            return error.VLogCorrupted;
-        }
-
-        return out;
     }
 
     /// Caller holds write_mutex. Retain startup failures for write/sync/close to report.

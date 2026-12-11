@@ -10,6 +10,7 @@ const entry = @import("format.zig");
 const refcount = @import("../util/refcount.zig");
 const BlockCache = @import("../cache/block_cache.zig").BlockCache;
 const crc = @import("../util/crc.zig");
+const Target = @import("../util/read_target.zig").Target;
 
 pub const ReadResult = struct {
     seq: u64,
@@ -40,6 +41,122 @@ pub const Reader = struct {
             .file = file,
             .file_id = file_id,
         });
+    }
+
+    /// Read a value into owned or caller-provided storage after validating its
+    /// reference. Small records need one bounded read before result allocation.
+    /// A cached immutable record is authoritative until eviction: validate its
+    /// bytes without rereading the file, just like readAtCached. The caller must
+    /// pin the reader through this operation and enforce the retirement gate.
+    pub fn readValueTo(
+        self: *Reader,
+        offset: u64,
+        expected_key: []const u8,
+        value_len: usize,
+        target: Target,
+        cache: ?*BlockCache,
+        max_record_bytes: usize,
+    ) ![]const u8 {
+        if (offset % entry.entry_align != 0 or offset > std.math.maxInt(u32) or
+            expected_key.len > std.math.maxInt(u32) or value_len > std.math.maxInt(u32))
+        {
+            return error.VLogCorrupted;
+        }
+        const payload_len = std.math.add(u64, expected_key.len, value_len) catch
+            return error.VLogCorrupted;
+        const record_len_u64 = std.math.add(
+            u64,
+            payload_len,
+            entry.header_len + entry.crc_len,
+        ) catch return error.VLogCorrupted;
+        _ = std.math.add(u64, offset, record_len_u64) catch return error.VLogCorrupted;
+        const record_len = std.math.cast(usize, record_len_u64) orelse return error.VLogCorrupted;
+        // SST and VLog ids share the global file-id space, so this key cannot
+        // alias an SST block. Cache admission remains bounded and best effort.
+        const cache_key = @import("../cache/block_cache.zig").Key{
+            .file_id = self.file_id,
+            .offset = offset,
+        };
+        const cache_enabled = cache != null and max_record_bytes != 0 and
+            record_len <= max_record_bytes;
+        if (cache_enabled and cache.?.canStore(cache_key, 1)) {
+            if (cache.?.acquire(cache_key)) |cached| {
+                var held = cached;
+                defer held.release();
+                const value = try validatedValue(held.bytes(), expected_key, value_len);
+                return target.copy(value);
+            }
+        }
+
+        var record: [8192]u8 = undefined;
+        if (record_len <= record.len) {
+            const bytes = record[0..record_len];
+            disk.preadAll(self.file, self.io, bytes, offset) catch |err| switch (err) {
+                error.UnexpectedEof => return error.VLogCorrupted,
+                else => return err,
+            };
+            // A complete read proves the record extent, without a separate
+            // header preflight or stat. No result storage exists before CRCs,
+            // exact lengths and key identity have all been checked.
+            const value = try validatedValue(bytes, expected_key, value_len);
+            const result = try target.copy(value);
+            if (cache_enabled and cache.?.canStore(cache_key, record_len)) {
+                var held = cache.?.insertCopy(cache_key, bytes) catch return result;
+                held.release();
+            }
+            return result;
+        }
+
+        // Large values retain the allocation-safe header/extent preflight and
+        // streaming read. Verify the requested key before allocating the value;
+        // the streaming reader then verifies the complete payload CRC again.
+        try self.validateReadAt(offset, expected_key.len, value_len);
+        var key_stack: [256]u8 = undefined;
+        const key = if (expected_key.len <= key_stack.len)
+            key_stack[0..expected_key.len]
+        else
+            try self.allocator.alloc(u8, expected_key.len);
+        defer if (expected_key.len > key_stack.len) self.allocator.free(key);
+        try self.readInto(key, offset + entry.header_len);
+        if (!std.mem.eql(u8, key, expected_key)) {
+            return error.VLogCorrupted;
+        }
+
+        const result = try target.acquire(value_len);
+        errdefer target.release(result);
+        const read = try self.readAtImpl(offset, key, result, cache, max_record_bytes);
+        if (read.value.len != value_len or !std.mem.eql(u8, read.key, expected_key)) {
+            return error.VLogCorrupted;
+        }
+        return result;
+    }
+
+    fn validatedValue(
+        record: []const u8,
+        expected_key: []const u8,
+        value_len: usize,
+    ) error{ VLogCorrupted, UnsupportedFormatVersion }![]const u8 {
+        const h = try entry.decodeHeader(record);
+        if (h.key_len != expected_key.len or h.val_len != value_len) {
+            return error.VLogCorrupted;
+        }
+        const key_end = std.math.add(usize, entry.header_len, h.key_len) catch
+            return error.VLogCorrupted;
+        const value_end = std.math.add(usize, key_end, h.val_len) catch
+            return error.VLogCorrupted;
+        const record_end = std.math.add(usize, value_end, entry.crc_len) catch
+            return error.VLogCorrupted;
+        if (record_end != record.len or
+            !std.mem.eql(u8, record[entry.header_len..key_end], expected_key))
+        {
+            return error.VLogCorrupted;
+        }
+        if (crc.crc32(record[entry.header_len..value_end]) !=
+            std.mem.readInt(u32, record[value_end..][0..entry.crc_len], .little))
+        {
+            return error.VLogCorrupted;
+        }
+        return record[key_end..value_end];
     }
 
     /// Validate an index pointer before allocating its key/value buffers. This
@@ -344,6 +461,421 @@ pub const Reader = struct {
 
     pub const Holder = refcount.RefCounted(Reader, destroy);
 };
+
+test "reader value: bounded reads and cached snapshots validate before target allocation" {
+    const NoStat = struct {
+        fn length(_: ?*anyopaque, _: disk.File) disk.File.LengthError!u64 {
+            return error.Unexpected;
+        }
+    };
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var faults: disk.TestFaults = .{};
+    const a = std.testing.allocator;
+    const io = Io{ .backend = std.testing.io, .test_faults = &faults };
+    var w = try @import("writer.zig").Writer.create(tmp.dir, io, 61, 1 << 20);
+    defer w.close(io);
+    const payload: [8192 - entry.header_len - 3 - entry.crc_len]u8 = @splat(0x5a);
+    const p = try w.append(io, 1, 0, "key", &payload, null);
+    const holder = try Reader.open(a, tmp.dir, io, 61);
+    defer holder.release();
+    var vtable = std.testing.io.vtable.*;
+    vtable.fileLength = NoStat.length;
+    holder.data.io.backend.vtable = &vtable;
+    var cache = BlockCache.init(a, io, 32 * 1024);
+    defer cache.deinit();
+
+    // The first read succeeds without stat, the next disk read would fail.
+    faults.read.arm(holder.data.file.handle, 1);
+    defer faults.read.disarm();
+    const owned = try holder.data.readValueTo(
+        p.offset,
+        "key",
+        payload.len,
+        .{ .allocator = a },
+        &cache,
+        8192,
+    );
+    defer a.free(owned);
+    try std.testing.expectEqualSlices(u8, &payload, owned);
+    try std.testing.expectEqual(@as(usize, 1), faults.read.callCount());
+
+    var out: [payload.len]u8 = undefined;
+    const borrowed = try holder.data.readValueTo(
+        p.offset,
+        "key",
+        payload.len,
+        .{ .buffer = &out },
+        &cache,
+        8192,
+    );
+    try std.testing.expectEqual(out[0..].ptr, borrowed.ptr);
+    try std.testing.expectEqualSlices(u8, &payload, borrowed);
+    try std.testing.expectEqual(@as(usize, 1), faults.read.callCount());
+    try std.testing.expectError(error.InputOutput, holder.data.readValueTo(
+        p.offset,
+        "key",
+        payload.len,
+        .{ .buffer = &out },
+        &cache,
+        0,
+    ));
+    faults.read.disarm();
+
+    try w.file.setLength(io.backend, 0);
+    try std.testing.expectEqualSlices(u8, &payload, try holder.data.readValueTo(
+        p.offset,
+        "key",
+        payload.len,
+        .{ .buffer = &out },
+        &cache,
+        8192,
+    ));
+    try std.testing.expectError(error.VLogCorrupted, holder.data.readValueTo(
+        p.offset,
+        "key",
+        payload.len,
+        .{ .buffer = &out },
+        &cache,
+        0,
+    ));
+}
+
+test "reader value: corrupt complete records and truncated reads never allocate a result" {
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const a = std.testing.allocator;
+    const io = Io{ .backend = std.testing.io };
+    const file = try tmp.dir.createFile(io.backend, "000062.vlog", .{ .read = true });
+    defer file.close(io.backend);
+    const holder = try Reader.open(a, tmp.dir, io, 62);
+    defer holder.release();
+    var original: [entry.header_len + 3 + 5 + entry.crc_len]u8 = undefined;
+    entry.encodeHeader(original[0..entry.header_len], 1, 0, 3, 5);
+    @memcpy(original[entry.header_len..][0..8], "keyvalue");
+    std.mem.writeInt(
+        u32,
+        original[original.len - entry.crc_len ..],
+        entry.entryCrc("key", "value"),
+        .little,
+    );
+    const Damage = enum {
+        header_crc,
+        lengths,
+        payload_crc,
+        key,
+        version,
+        truncated_header,
+        truncated_crc,
+    };
+    for (std.enums.values(Damage)) |damage| {
+        var record = original;
+        var length: usize = record.len;
+        var expected_key: []const u8 = "key";
+        const expected_error = if (damage == .version)
+            error.UnsupportedFormatVersion
+        else
+            error.VLogCorrupted;
+        switch (damage) {
+            .header_crc => record[32] ^= 1,
+            .lengths => entry.encodeHeader(record[0..entry.header_len], 1, 0, 4, 4),
+            .payload_crc => record[entry.header_len + 3] ^= 1,
+            .key => expected_key = "bad",
+            .version => {
+                record[4] = 2;
+                std.mem.writeInt(u32, record[32..36], crc.crc32(record[0..32]), .little);
+            },
+            .truncated_header => length = entry.header_len - 1,
+            .truncated_crc => length -= 1,
+        }
+        try disk.pwriteAll(file, io, record[0..length], 0);
+        try file.setLength(io.backend, length);
+        var failing = std.testing.FailingAllocator.init(a, .{ .fail_index = 0 });
+        try std.testing.expectError(expected_error, holder.data.readValueTo(
+            0,
+            expected_key,
+            5,
+            .{ .allocator = failing.allocator() },
+            null,
+            0,
+        ));
+        try std.testing.expect(!failing.has_induced_failure);
+
+        var cache = BlockCache.init(a, io, 4096);
+        defer cache.deinit();
+        var held = try cache.insertCopy(.{ .file_id = 62, .offset = 0 }, record[0..length]);
+        held.release();
+        try std.testing.expectError(expected_error, holder.data.readValueTo(
+            0,
+            expected_key,
+            5,
+            .{ .allocator = failing.allocator() },
+            &cache,
+            8192,
+        ));
+        try std.testing.expect(!failing.has_induced_failure);
+        var output: [5]u8 = @splat(0xa5);
+        try std.testing.expectError(expected_error, holder.data.readValueTo(
+            0,
+            expected_key,
+            5,
+            .{ .buffer = &output },
+            &cache,
+            8192,
+        ));
+        try std.testing.expectEqualSlices(u8, &@as([5]u8, @splat(0xa5)), &output);
+    }
+}
+
+test "reader value: allocation failures and admission limits preserve valid reads" {
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const a = std.testing.allocator;
+    const io = Io{ .backend = std.testing.io };
+    var w = try @import("writer.zig").Writer.create(tmp.dir, io, 63, 1 << 20);
+    defer w.close(io);
+    const p = try w.append(io, 1, 0, "key", "value", null);
+    const empty = try w.append(io, 2, 0, "", "", null);
+    const holder = try Reader.open(a, tmp.dir, io, 63);
+    defer holder.release();
+
+    for (0..4) |fail_index| {
+        var failing = std.testing.FailingAllocator.init(a, .{ .fail_index = fail_index });
+        var cache = BlockCache.init(failing.allocator(), io, 4096);
+        defer cache.deinit();
+        var output: [5]u8 = undefined;
+        try std.testing.expectEqualStrings("value", try holder.data.readValueTo(
+            p.offset,
+            "key",
+            5,
+            .{ .buffer = &output },
+            &cache,
+            8192,
+        ));
+    }
+    for ([_]usize{ 0, 47, 48, 8192 }) |limit| {
+        var cache = BlockCache.init(a, io, 4096);
+        defer cache.deinit();
+        var failing = std.testing.FailingAllocator.init(a, .{ .fail_index = 0 });
+        try std.testing.expectError(error.OutOfMemory, holder.data.readValueTo(
+            p.offset,
+            "key",
+            5,
+            .{ .allocator = failing.allocator() },
+            &cache,
+            limit,
+        ));
+        var output: [5]u8 = undefined;
+        _ = try holder.data.readValueTo(p.offset, "key", 5, .{ .buffer = &output }, &cache, limit);
+        try std.testing.expectEqual(limit >= 48, cache.stats().bytes != 0);
+        try std.testing.expectError(error.OutOfMemory, holder.data.readValueTo(
+            p.offset,
+            "key",
+            5,
+            .{ .allocator = failing.allocator() },
+            &cache,
+            limit,
+        ));
+        try std.testing.expectError(error.BufferTooSmall, holder.data.readValueTo(
+            p.offset,
+            "key",
+            5,
+            .{ .buffer = output[0..4] },
+            &cache,
+            limit,
+        ));
+    }
+    var output: [0]u8 = .{};
+    try std.testing.expectEqual(@as(usize, 0), (try holder.data.readValueTo(
+        empty.offset,
+        "",
+        0,
+        .{ .buffer = &output },
+        null,
+        0,
+    )).len);
+}
+
+test "reader value: large records preflight and verify keys before allocation" {
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const a = std.testing.allocator;
+    const io = Io{ .backend = std.testing.io };
+    var w = try @import("writer.zig").Writer.create(tmp.dir, io, 64, 1 << 20);
+    defer w.close(io);
+    const key: [300]u8 = @splat('k');
+    const bad_key: [300]u8 = @splat('b');
+    const value: [9000]u8 = @splat('v');
+    const p = try w.append(io, 1, 0, &key, &value, null);
+    const holder = try Reader.open(a, tmp.dir, io, 64);
+    defer holder.release();
+    var cache = BlockCache.init(a, io, 64 * 1024);
+    defer cache.deinit();
+    var failing = std.testing.FailingAllocator.init(a, .{ .fail_index = 0 });
+    try std.testing.expectError(error.VLogCorrupted, holder.data.readValueTo(
+        p.offset,
+        &bad_key,
+        value.len,
+        .{ .allocator = failing.allocator() },
+        &cache,
+        32 * 1024,
+    ));
+    try std.testing.expect(!failing.has_induced_failure);
+    try std.testing.expectError(error.OutOfMemory, holder.data.readValueTo(
+        p.offset,
+        &key,
+        value.len,
+        .{ .allocator = failing.allocator() },
+        &cache,
+        32 * 1024,
+    ));
+    var streaming: [value.len]u8 = undefined;
+    try std.testing.expectEqualSlices(u8, &value, try holder.data.readValueTo(
+        p.offset,
+        &key,
+        value.len,
+        .{ .buffer = &streaming },
+        &cache,
+        0,
+    ));
+    try std.testing.expectEqual(@as(usize, 0), cache.stats().bytes);
+    var failing_key_reader = holder.data;
+    failing_key_reader.allocator = std.testing.failing_allocator;
+    try std.testing.expectError(error.OutOfMemory, failing_key_reader.readValueTo(
+        p.offset,
+        &key,
+        value.len,
+        .{ .buffer = &streaming },
+        &cache,
+        0,
+    ));
+
+    try disk.pwriteAll(w.file, io, "!", p.offset + entry.header_len + key.len);
+    var tracking = std.testing.FailingAllocator.init(a, .{});
+    try std.testing.expectError(error.VLogCorrupted, holder.data.readValueTo(
+        p.offset,
+        &key,
+        value.len,
+        .{ .allocator = tracking.allocator() },
+        &cache,
+        0,
+    ));
+    try std.testing.expectEqual(tracking.allocated_bytes, tracking.freed_bytes);
+    try disk.pwriteAll(w.file, io, value[0..1], p.offset + entry.header_len + key.len);
+
+    const result = try holder.data.readValueTo(
+        p.offset,
+        &key,
+        value.len,
+        .{ .allocator = a },
+        &cache,
+        32 * 1024,
+    );
+    defer a.free(result);
+    try std.testing.expectEqualSlices(u8, &value, result);
+    var output: [value.len]u8 = undefined;
+    try w.file.setLength(io.backend, 0);
+    try std.testing.expectEqualSlices(u8, &value, try holder.data.readValueTo(
+        p.offset,
+        &key,
+        value.len,
+        .{ .buffer = &output },
+        &cache,
+        32 * 1024,
+    ));
+    failing = std.testing.FailingAllocator.init(a, .{ .fail_index = 0 });
+    try std.testing.expectError(error.VLogCorrupted, holder.data.readValueTo(
+        p.offset,
+        &key,
+        value.len,
+        .{ .allocator = failing.allocator() },
+        &cache,
+        0,
+    ));
+    try std.testing.expect(!failing.has_induced_failure);
+}
+
+test "reader value: oversized record extents remain valid without speculative value allocation" {
+    const Source = struct {
+        header: [entry.header_len]u8 = undefined,
+        size: u64,
+
+        fn read(
+            context: ?*anyopaque,
+            _: disk.File,
+            buffers: []const []u8,
+            offset: u64,
+        ) Io.file.ReadPositionalError!usize {
+            const self: *@This() = @ptrCast(@alignCast(context.?));
+            const bytes: []const u8 = if (offset == 0)
+                &self.header
+            else if (offset == entry.header_len)
+                "k"
+            else
+                return error.InputOutput;
+            var copied: usize = 0;
+            for (buffers) |buffer| {
+                if (buffer.len > bytes.len - copied) return error.InputOutput;
+                @memcpy(buffer, bytes[copied..][0..buffer.len]);
+                copied += buffer.len;
+            }
+            return copied;
+        }
+
+        fn length(context: ?*anyopaque, _: disk.File) disk.File.LengthError!u64 {
+            const self: *@This() = @ptrCast(@alignCast(context.?));
+            return self.size;
+        }
+    };
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const file = try tmp.dir.createFile(std.testing.io, "oversized-value", .{});
+    defer file.close(std.testing.io);
+    const value_len = std.math.maxInt(u32);
+    var source = Source{ .size = @as(u64, value_len) + entry.header_len + 1 + entry.crc_len };
+    entry.encodeHeader(&source.header, 1, 0, 1, value_len);
+    var vtable = std.testing.io.vtable.*;
+    vtable.fileReadPositional = Source.read;
+    vtable.fileLength = Source.length;
+    var reader = Reader{
+        .allocator = std.testing.failing_allocator,
+        .io = .{ .backend = .{ .userdata = &source, .vtable = &vtable } },
+        .file = file,
+        .file_id = 65,
+    };
+    var failing = std.testing.FailingAllocator.init(std.testing.allocator, .{ .fail_index = 0 });
+    try std.testing.expectError(error.OutOfMemory, reader.readValueTo(
+        0,
+        "k",
+        value_len,
+        .{ .allocator = failing.allocator() },
+        null,
+        0,
+    ));
+    try std.testing.expect(failing.has_induced_failure);
+    failing = std.testing.FailingAllocator.init(std.testing.allocator, .{ .fail_index = 0 });
+    source.size -= 1;
+    try std.testing.expectError(error.VLogCorrupted, reader.readValueTo(
+        0,
+        "k",
+        value_len,
+        .{ .allocator = failing.allocator() },
+        null,
+        0,
+    ));
+    try std.testing.expect(!failing.has_induced_failure);
+    for ([_]u64{ 1, @as(u64, std.math.maxInt(u32)) + 1, std.math.maxInt(u64) - 7 }) |offset| {
+        try std.testing.expectError(error.VLogCorrupted, reader.readValueTo(
+            offset,
+            "k",
+            value_len,
+            .{ .allocator = failing.allocator() },
+            null,
+            0,
+        ));
+    }
+    try std.testing.expect(!failing.has_induced_failure);
+}
 
 test "reader: unaligned pointers, bit rot, and torn tails are VLogCorrupted" {
     const writer = @import("writer.zig");

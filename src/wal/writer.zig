@@ -42,7 +42,7 @@ pub const Wal = struct {
         encodeHeader(&hdr, frame_type, @intCast(payload.len), crc.crc32(payload));
         // Small frames trade a bounded copy for one fewer file call.
         // Keep large payloads streaming so stack usage stays bounded.
-        var record: [4096]u8 = undefined;
+        var record: [8192]u8 = undefined;
         if (payload.len <= record.len - frame_header_len) {
             @memcpy(record[0..frame_header_len], &hdr);
             @memcpy(record[frame_header_len..][0..payload.len], payload);
@@ -57,6 +57,39 @@ pub const Wal = struct {
             try disk.pwriteAll(self.file, io, payload, self.end + frame_header_len);
         }
         self.end += frame_header_len + payload.len;
+    }
+
+    /// Append a complete batch and its watermark using the normal frame format.
+    /// The caller must sync all referenced VLogs before calling, and must fsync
+    /// the WAL and its directory before acknowledging the watermark.
+    pub fn appendWithSynced(
+        self: *Wal,
+        io: Io,
+        payload: []const u8,
+        synced_seq: u64,
+    ) Io.file.WritePositionalError!void {
+        std.debug.assert(payload.len > 0 and payload.len <= max_payload_len);
+        var record: [8192]u8 = undefined;
+        const overhead = 2 * frame_header_len + 8;
+        if (payload.len > record.len - overhead) {
+            try self.append(io, .full, payload);
+            return self.appendSynced(io, synced_seq);
+        }
+
+        encodeHeader(record[0..frame_header_len], .full, @intCast(payload.len), crc.crc32(payload));
+        @memcpy(record[frame_header_len..][0..payload.len], payload);
+        const marker = frame_header_len + payload.len;
+        const sequence = record[marker + frame_header_len ..][0..8];
+        coding.putU64(sequence, synced_seq);
+        encodeHeader(
+            record[marker..][0..frame_header_len],
+            .synced,
+            8,
+            crc.crc32(sequence),
+        );
+        const len = payload.len + overhead;
+        try disk.pwriteAll(self.file, io, record[0..len], self.end);
+        self.end += len;
     }
 
     pub fn appendSynced(self: *Wal, io: Io, synced_seq: u64) Io.file.WritePositionalError!void {
@@ -102,4 +135,73 @@ test "writer: WAL directory sync is one-shot until a new file is created" {
     try std.testing.expectEqual(@as(usize, 1), faults.directory_sync.callCount());
     try wal.syncDirectoryIfDirty(tmp.dir, io);
     try std.testing.expectEqual(@as(usize, 1), faults.directory_sync.callCount());
+}
+
+test "writer: combined batch and watermark preserve replay boundaries and torn tails" {
+    const reader = @import("reader.zig");
+    var faults: disk.TestFaults = .{};
+    const io = Io{ .backend = std.testing.io, .test_faults = &faults };
+    for ([_]usize{ 1, 4096, 8154, 8155, max_payload_len }) |len| {
+        var tmp = std.testing.tmpDir(.{});
+        defer tmp.cleanup();
+        var wal = try Wal.create(tmp.dir, io, "combined.wal");
+        defer wal.close(io);
+        const payload = try std.testing.allocator.alloc(u8, len);
+        defer std.testing.allocator.free(payload);
+        @memset(payload, 0x5a);
+        faults.write.arm(wal.file.handle, std.math.maxInt(usize));
+        try wal.appendWithSynced(io, payload, 7);
+        if (len <= 8192 - 2 * frame_header_len - 8) {
+            try std.testing.expectEqual(@as(usize, 1), faults.write.callCount());
+        }
+        faults.write.disarm();
+        const first_end = wal.end;
+        try wal.appendWithSynced(io, "next", 8);
+        var buf: [max_payload_len]u8 = undefined;
+        var replay = reader.Replay.init(wal.file, &buf);
+        try std.testing.expectEqualSlices(u8, payload, (try replay.next(io)).?.batch);
+        try std.testing.expectEqual(@as(u64, 7), (try replay.next(io)).?.synced);
+        try std.testing.expectEqualStrings("next", (try replay.next(io)).?.batch);
+        try std.testing.expectEqual(@as(u64, 8), (try replay.next(io)).?.synced);
+        try std.testing.expect((try replay.next(io)) == null);
+        try std.testing.expectEqual(wal.end, replay.truncate_at);
+
+        // A torn watermark retains its complete batch, but never its sequence.
+        const full_end = frame_header_len + len;
+        try wal.truncateTo(io, first_end - 1);
+        replay = reader.Replay.init(wal.file, &buf);
+        try std.testing.expectEqualSlices(u8, payload, (try replay.next(io)).?.batch);
+        try std.testing.expect((try replay.next(io)) == null);
+        try std.testing.expectEqual(@as(u64, 0), replay.synced_seq);
+        try std.testing.expectEqual(full_end, replay.truncate_at);
+
+        try wal.truncateTo(io, full_end - 1);
+        replay = reader.Replay.init(wal.file, &buf);
+        try std.testing.expect((try replay.next(io)) == null);
+        try std.testing.expectEqual(@as(u64, 0), replay.truncate_at);
+    }
+}
+
+test "writer: combined append failure retains its previous end and can roll back" {
+    var faults: disk.TestFaults = .{};
+    const io = Io{ .backend = std.testing.io, .test_faults = &faults };
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var wal = try Wal.create(tmp.dir, io, "failure.wal");
+    defer wal.close(io);
+    try wal.appendWithSynced(io, "before", 1);
+    const before = wal.end;
+    faults.write.arm(wal.file.handle, 0);
+    try std.testing.expectError(error.InputOutput, wal.appendWithSynced(io, "failed", 2));
+    try std.testing.expectEqual(before, wal.end);
+    faults.write.disarm();
+    try wal.truncateTo(io, before);
+    try wal.appendWithSynced(io, "after", 3);
+    var buf: [64]u8 = undefined;
+    var replay = @import("reader.zig").Replay.init(wal.file, &buf);
+    try std.testing.expectEqualStrings("before", (try replay.next(io)).?.batch);
+    try std.testing.expectEqual(@as(u64, 1), (try replay.next(io)).?.synced);
+    try std.testing.expectEqualStrings("after", (try replay.next(io)).?.batch);
+    try std.testing.expectEqual(@as(u64, 3), (try replay.next(io)).?.synced);
+    try std.testing.expect((try replay.next(io)) == null);
 }

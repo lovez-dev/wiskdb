@@ -523,6 +523,7 @@ pub const TableReader = struct {
         block: BlockBytes = .{ .data = &.{}, .alloc = &.{} },
         cached: ?block_cache.Handle = null,
         use_cache: bool = false,
+        lookup_cache: bool = false,
         iter: bi.BlockIter,
         done: bool = true,
         index_valid: bool = false,
@@ -536,6 +537,13 @@ pub const TableReader = struct {
         pub fn initCached(t: *TableReader) TableIter {
             var result = init(t);
             result.use_cache = true;
+            return result;
+        }
+
+        /// Reuse hot point-read blocks without admitting sequential misses.
+        pub fn initCacheLookup(t: *TableReader) TableIter {
+            var result = init(t);
+            result.lookup_cache = true;
             return result;
         }
 
@@ -659,7 +667,7 @@ pub const TableReader = struct {
                     _ = self.table.bytes_read.fetchAdd(bytes_read, .monotonic);
                 }
 
-                const cache = if (self.use_cache) self.table.block_cache else null;
+                const cache = if (self.use_cache or self.lookup_cache) self.table.block_cache else null;
                 const cache_key = block_cache.Key{
                     .file_id = self.table.block_file_id,
                     .offset = handle.offset,
@@ -681,7 +689,7 @@ pub const TableReader = struct {
                     );
                     _ = self.table.data_block_reads.fetchAdd(1, .monotonic);
                     if (cache) |c| {
-                        if (c.canStore(cache_key, self.block.alloc.len)) {
+                        if (self.use_cache and c.canStore(cache_key, self.block.alloc.len)) {
                             const owned = self.block;
                             self.block = .{ .data = &.{}, .alloc = &.{} };
                             self.cached = try c.insertOwned(cache_key, .{
@@ -1095,6 +1103,59 @@ test "table reader: cached iterators reuse blocks and release pins across failur
         walkCachedTable,
         .{ tmp.dir, false },
     );
+}
+
+test "table reader: lookup-only iterators reuse hot blocks without admitting misses" {
+    const alloc = std.testing.allocator;
+    const io = Io{ .backend = std.testing.io };
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    try writeTestTable(alloc, io, tmp.dir, "lookup-iter.sst", 150);
+    var cache = block_cache.BlockCache.init(alloc, io, 1024 * 1024);
+    defer cache.deinit();
+    var table = try TableReader.openWithCache(
+        alloc,
+        io,
+        tmp.dir,
+        "lookup-iter.sst",
+        &cache,
+        72,
+    );
+    defer table.deinit();
+    {
+        var cold = TableReader.TableIter.initCacheLookup(&table);
+        defer cold.deinit();
+        try cold.seekToFirst();
+        try std.testing.expect(cold.valid());
+        try std.testing.expectEqual(@as(usize, 0), cache.stats().bytes);
+    }
+    {
+        var warm = TableReader.TableIter.initCached(&table);
+        defer warm.deinit();
+        try warm.seekToFirst();
+        try std.testing.expect(warm.valid());
+    }
+    const bytes = cache.stats().bytes;
+    const reads = table.data_block_reads.load(.monotonic);
+    try std.testing.expect(bytes > 0);
+    {
+        var lookup = TableReader.TableIter.initCacheLookup(&table);
+        defer lookup.deinit();
+        try lookup.seekToFirst();
+        try std.testing.expectEqual(reads, table.data_block_reads.load(.monotonic));
+        var count: usize = 0;
+        while (lookup.valid()) : (try lookup.next()) count += 1;
+        try std.testing.expectEqual(@as(usize, 150), count);
+        try std.testing.expect(table.data_block_reads.load(.monotonic) > reads);
+        try std.testing.expectEqual(bytes, cache.stats().bytes);
+        try lookup.seekToLast();
+        count = 0;
+        while (lookup.valid()) : (try lookup.prev()) count += 1;
+        try std.testing.expectEqual(@as(usize, 150), count);
+        try std.testing.expectEqual(bytes, cache.stats().bytes);
+    }
+    cache.invalidateFile(72);
+    try std.testing.expectEqual(@as(usize, 0), cache.stats().bytes);
 }
 
 fn openIndexWithFailures(allocator: std.mem.Allocator, dir: disk.Dir) !void {

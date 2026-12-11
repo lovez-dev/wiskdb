@@ -117,7 +117,17 @@ inline fn publishOneLocked(
     }
 }
 
-inline fn appendWalLocked(db: *Db, batch: *const std.ArrayListUnmanaged(u8)) !void {
+inline fn appendWalLocked(db: *Db, batch: *const std.ArrayListUnmanaged(u8), last: u64) !void {
+    const synchronous = db.options.durability == .sync;
+    if (synchronous) {
+        // A persisted watermark must never reference unsynced external values.
+        // Complete this barrier before either frame can reach the WAL.
+        try db.vlog.sync(db.io);
+        if (batch.items.len <= wf.max_payload_len) {
+            return db.wal.appendWithSynced(db.io, batch.items, last);
+        }
+    }
+
     var pos: usize = 0;
     while (pos < batch.items.len) {
         const end = @min(pos + wf.max_payload_len, batch.items.len);
@@ -132,11 +142,19 @@ inline fn appendWalLocked(db: *Db, batch: *const std.ArrayListUnmanaged(u8)) !vo
         try db.wal.append(db.io, kind, batch.items[pos..end]);
         pos = end;
     }
+    if (synchronous) {
+        try db.wal.appendSynced(db.io, last);
+    }
 }
 
 inline fn commitWriteLocked(db: *Db, last: u64) !void {
     if (db.options.durability == .sync) {
-        try db.syncThrough(last);
+        // appendWalLocked already emitted the watermark after the VLog barrier.
+        // Publish the durable sequence only after MemTable insertion and every
+        // persistence barrier succeeds, just as syncThrough does.
+        try db.wal.sync(db.io);
+        try db.wal.syncDirectoryIfDirty(db.wal_dir, db.io);
+        db.durable_seq.store(last, .release);
     }
     db.last_seq.store(last, .release);
     db.write_cond.broadcast(db.io);
@@ -185,7 +203,7 @@ inline fn writeSingleOpLocked(db: *Db, op: Op, known_checksum: ?u32) !void {
         return error.BatchTooLarge;
     }
     wal_started = true;
-    try appendWalLocked(db, batch);
+    try appendWalLocked(db, batch, first);
     try publishOneLocked(db, op, first, ptr, checksum);
     try commitWriteLocked(db, first);
 }
@@ -353,7 +371,7 @@ fn writeUnqueued(db: *Db, ops: []const Op, prepared_checksums: ?[]const u32) !vo
     }
 
     wal_started = true;
-    try appendWalLocked(db, batch);
+    try appendWalLocked(db, batch, my_last);
 
     for (ops, 0..) |op, i| {
         try publishOneLocked(db, op, first + i, ptrs[i], checksums[i]);
@@ -710,4 +728,136 @@ test "external writes: supplied value CRC matches the combined VLog entry after 
         return error.TestUnexpectedResult;
     defer allocator.free(after_reopen);
     try std.testing.expectEqualSlices(u8, value, after_reopen);
+}
+
+test "synchronous WAL: inline external and fragmented batches persist complete watermarks" {
+    const disk = @import("io/io.zig");
+    const allocator = std.testing.allocator;
+    for ([_]usize{ 128, 600, 4096, 20000 }) |len| {
+        var tmp = std.testing.tmpDir(.{ .iterate = true });
+        defer tmp.cleanup();
+        var faults: disk.TestFaults = .{};
+        const io = Io{ .backend = std.testing.io, .test_faults = &faults };
+        var db = try Db.open(allocator, io, tmp.dir, .{
+            .durability = .sync,
+            .value_threshold = if (len <= 600) 512 else 65536,
+            .automatic_gc = false,
+        });
+        defer db.deinit();
+        const value = try allocator.alloc(u8, len);
+        defer allocator.free(value);
+        @memset(value, 's');
+        const ops = [_]Op{
+            .{ .put = .{ .key = "a", .value = value } },
+            .{ .put = .{ .key = "b", .value = value } },
+        };
+        try writeBatch(&db, &ops);
+        try expectBatch(&db, &ops);
+        try std.testing.expectEqual(@as(u64, 2), db.durable_seq.load(.acquire));
+        try db.put("external", value);
+        const last = db.last_seq.load(.acquire);
+        try std.testing.expectEqual(last, db.durable_seq.load(.acquire));
+        const buffer = try allocator.alloc(u8, replay.replay_buf_len);
+        defer allocator.free(buffer);
+        var reader = @import("wal/reader.zig").Replay.init(db.wal.file, buffer);
+        var batches: usize = 0;
+        var marks: usize = 0;
+        while (try reader.next(io)) |item| {
+            switch (item) {
+                .batch => batches += 1,
+                .synced => marks += 1,
+            }
+        }
+        try std.testing.expectEqual(@as(usize, 2), batches);
+        try std.testing.expectEqual(@as(usize, 2), marks);
+        try std.testing.expectEqual(last, reader.synced_seq);
+        try std.testing.expectEqual(db.wal.end, reader.truncate_at);
+        try db.flush();
+        try expectBatch(&db, &ops);
+        try db.put("rotated-generation", value);
+        try std.testing.expectEqual(
+            db.last_seq.load(.acquire),
+            db.durable_seq.load(.acquire),
+        );
+        const rotated = (try db.get("rotated-generation")) orelse
+            return error.TestUnexpectedResult;
+        defer allocator.free(rotated);
+        try std.testing.expectEqualSlices(u8, value, rotated);
+    }
+}
+
+test "synchronous WAL: failed barriers never acknowledge or expose a batch" {
+    const disk = @import("io/io.zig");
+    const Failure = enum { vlog_sync, wal_write, wal_sync, wal_directory };
+    for ([_]Failure{ .vlog_sync, .wal_write, .wal_sync, .wal_directory }) |failure| {
+        var tmp = std.testing.tmpDir(.{ .iterate = true });
+        defer tmp.cleanup();
+        var faults: disk.TestFaults = .{};
+        const io = Io{ .backend = std.testing.io, .test_faults = &faults };
+        var db = try Db.open(std.testing.allocator, io, tmp.dir, .{
+            .durability = .sync,
+            .automatic_gc = false,
+        });
+        defer db.deinit();
+        const before = db.wal.end;
+        switch (failure) {
+            .vlog_sync => faults.sync.arm(db.vlog.writer.file.handle, 0),
+            .wal_write => faults.write.arm(db.wal.file.handle, 0),
+            .wal_sync => faults.sync.arm(db.wal.file.handle, 0),
+            .wal_directory => faults.directory_sync.arm(db.wal_dir.handle, 0),
+        }
+        const value: [600]u8 = @splat('v');
+        try std.testing.expectError(error.InputOutput, db.put("unacknowledged", &value));
+        faults.sync.disarm();
+        faults.write.disarm();
+        faults.directory_sync.disarm();
+        try std.testing.expectEqual(@as(u64, 0), db.durable_seq.load(.acquire));
+        try std.testing.expectEqual(@as(u64, 0), db.last_seq.load(.acquire));
+        try std.testing.expectEqual(error.WriteFailed, db.background_error.?);
+        if (failure == .vlog_sync or failure == .wal_write) {
+            try std.testing.expectEqual(before, db.wal.end);
+        }
+        const actual = try db.get("unacknowledged");
+        defer if (actual) |bytes| db.allocator.free(bytes);
+        try std.testing.expect(actual == null);
+        try std.testing.expectError(error.WriteFailed, db.put("later", "blocked"));
+    }
+}
+
+test "synchronous WAL: MemTable allocation failure leaves watermark unacknowledged" {
+    var tmp = std.testing.tmpDir(.{ .iterate = true });
+    defer tmp.cleanup();
+    const allocator = std.testing.allocator;
+    const io = Io{ .backend = std.testing.io };
+    var db = try Db.open(allocator, io, tmp.dir, .{
+        .durability = .sync,
+        .automatic_gc = false,
+    });
+    defer db.deinit();
+    const key = try allocator.alloc(u8, 16384);
+    defer allocator.free(key);
+    @memset(key, 'k');
+    try db.wal_scratch.ensureTotalCapacity(db.internal_allocator, key.len + 64);
+
+    const arena = &db.memtables.current.data.arena;
+    const saved = arena.child_allocator;
+    var failing = std.testing.FailingAllocator.init(saved, .{ .fail_index = 0 });
+    {
+        arena.child_allocator = failing.allocator();
+        defer arena.child_allocator = saved;
+        try std.testing.expectError(error.OutOfMemory, db.put(key, "inline"));
+    }
+    try std.testing.expect(failing.has_induced_failure);
+    try std.testing.expectEqual(@as(u64, 0), db.durable_seq.load(.acquire));
+    try std.testing.expectEqual(@as(u64, 0), db.last_seq.load(.acquire));
+    try std.testing.expectEqual(error.WriteFailed, db.background_error.?);
+    try std.testing.expect((try db.get(key)) == null);
+
+    // An errored call may remain replayable, but must not be acknowledged in
+    // memory. The watermark still follows only complete, valid WAL batches.
+    var buffer: [32768]u8 = undefined;
+    var reader = @import("wal/reader.zig").Replay.init(db.wal.file, &buffer);
+    try std.testing.expect((try reader.next(io)).? == .batch);
+    try std.testing.expectEqual(@as(u64, 1), (try reader.next(io)).?.synced);
+    try std.testing.expect((try reader.next(io)) == null);
 }

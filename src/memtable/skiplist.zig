@@ -29,6 +29,8 @@ pub fn SkipList(comptime cmp: anytype) type {
         /// hint only — a stale value costs a level, never correctness.
         height: std.atomic.Value(u32) = .init(1),
         rng: rand.Rand,
+        /// Writer-only append predecessors; readers traverse published links.
+        tails: [max_height]?*Node = @splat(null),
 
         pub fn init(arena: *ArenaAllocator, seed: u64) !Self {
             const bytes = try arena.allocator().alignedAlloc(
@@ -186,12 +188,16 @@ pub fn SkipList(comptime cmp: anytype) type {
         ) !void {
             const h: usize = self.genHeight();
             var preds: [max_height]?*Node = undefined;
-            _ = self.find(
-                user_key,
-                seq,
-                kind,
-                &preds,
-            ); // duplicates are allowed (flush never re-inserts a key)
+            const append = if (self.tails[0]) |tail|
+                cmp(nodeKey(tail), user_key, seq, kind) == .lt
+            else
+                true;
+            if (append) {
+                for (0..max_height) |i| preds[i] = self.tails[i] orelse self.head;
+            } else {
+                // Equal internal keys retain the existing duplicate ordering.
+                _ = self.find(user_key, seq, kind, &preds);
+            }
             const n = try self.allocNode(user_key, seq, kind, header, payload, h);
             const tower = parts(n).tower;
             const cur_h: usize = self.height.load(.monotonic);
@@ -203,6 +209,7 @@ pub fn SkipList(comptime cmp: anytype) type {
             for (0..h) |i| {
                 const p = if (i < cur_h) preds[i].? else self.head;
                 @atomicStore(?*Node, self.slot(p, i), n, .release);
+                if (tower[i] == null) self.tails[i] = n;
             }
             if (h > cur_h) {
                 self.height.store(@intCast(h), .release);
@@ -292,6 +299,48 @@ pub fn SkipList(comptime cmp: anytype) type {
             return .{ .list = self };
         }
     };
+}
+
+test "skiplist: append predecessors stay linear and survive out-of-order versions" {
+    const Compare = struct {
+        var calls: usize = 0;
+        fn compare(key: []const u8, user: []const u8, seq: u64, kind: internal_key.Kind) std.math.Order {
+            calls += 1;
+            return internal_key.compareParts(key, user, seq, kind);
+        }
+    };
+    const SL = SkipList(Compare.compare);
+    var arena = ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    var list = try SL.init(&arena, 1201);
+    Compare.calls = 0;
+    var user: [2]u8 = undefined;
+    for (0..512) |id| {
+        std.mem.writeInt(u16, &user, @intCast(id), .big);
+        try list.insert(&user, 1, .put, "original");
+    }
+    try std.testing.expect(Compare.calls <= 512);
+    std.mem.writeInt(u16, &user, 256, .big);
+    try list.insert(&user, 2, .put, "updated");
+    std.mem.writeInt(u16, &user, 0, .big);
+    try list.insert(&user, 3, .delete, "");
+    std.mem.writeInt(u16, &user, 512, .big);
+    try list.insert(&user, 1, .put, "appended");
+    try list.insert(&user, 1, .put, "duplicate");
+    var it = list.iterator();
+    it.seek(&user, 1, .put);
+    try std.testing.expectEqualStrings("duplicate", it.value());
+    var previous: [2 + internal_key.suffix_len]u8 = undefined;
+    var count: usize = 0;
+    it.seekToFirst();
+    while (it.valid()) : (it.next()) {
+        if (count != 0) {
+            try std.testing.expect(internal_key.compare(&previous, it.key()) != .gt);
+        }
+        @memcpy(&previous, it.key());
+        count += 1;
+    }
+    try std.testing.expectEqual(@as(usize, 516), count);
 }
 
 test "shuffled inserts walk back sorted; findGE covers every boundary" {
