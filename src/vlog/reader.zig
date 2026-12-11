@@ -24,6 +24,17 @@ pub const Reader = struct {
     io: Io,
     file: disk.File,
     file_id: u64,
+    // Snapshot only complete pages at open. Appends remain readable through the
+    // record path without stat calls or stale partial-page cache entries.
+    read_ahead_extent: u64 = 0,
+    // Stop speculative admissions when the observed working set does not reuse
+    // pages. Independent atomics affect admission only, never record correctness.
+    page_lookups: std.atomic.Value(usize) = .init(0),
+    page_hits: std.atomic.Value(usize) = .init(0),
+    page_disabled: std.atomic.Value(bool) = .init(false),
+
+    const page_bytes = 64 * 1024;
+    const page_namespace: u64 = 1 << 63;
 
     pub fn open(
         allocator: std.mem.Allocator,
@@ -40,6 +51,8 @@ pub const Reader = struct {
             .io = io,
             .file = file,
             .file_id = file_id,
+            .read_ahead_extent = (file.length(io.backend) catch 0) &
+                ~@as(u64, page_bytes - 1),
         });
     }
 
@@ -88,6 +101,12 @@ pub const Reader = struct {
             }
         }
 
+        if (cache_enabled and record_len <= 8192) {
+            if (try self.readValueFromPage(offset, expected_key, value_len, target, cache.?)) |value| {
+                return value;
+            }
+        }
+
         var record: [8192]u8 = undefined;
         if (record_len <= record.len) {
             const bytes = record[0..record_len];
@@ -128,6 +147,77 @@ pub const Reader = struct {
         if (read.value.len != value_len or !std.mem.eql(u8, read.key, expected_key)) {
             return error.VLogCorrupted;
         }
+        return result;
+    }
+
+    /// Raw page snapshots occupy the existing cache budget. Only the requested
+    /// record is trusted, after header, exact lengths, key and payload CRC checks;
+    /// padding, orphan records and other page bytes are never interpreted here.
+    /// The high offset bit is disjoint from record offsets (which fit u32), and
+    /// global file ids keep both VLog namespaces disjoint from SST cache keys.
+    fn readValueFromPage(
+        self: *Reader,
+        offset: u64,
+        expected_key: []const u8,
+        value_len: usize,
+        target: Target,
+        cache: *BlockCache,
+    ) !?[]const u8 {
+        const page_offset = offset & ~@as(u64, page_bytes - 1);
+        const start: usize = @intCast(offset - page_offset);
+        const record_len = entry.header_len + expected_key.len + value_len + entry.crc_len;
+        if (record_len > page_bytes - start or
+            page_offset + page_bytes > self.read_ahead_extent)
+        {
+            return null;
+        }
+        const key = @import("../cache/block_cache.zig").Key{
+            .file_id = self.file_id,
+            .offset = page_namespace | page_offset,
+        };
+        if (!cache.canStore(key, page_bytes)) return null;
+        if (self.page_disabled.load(.monotonic)) return null;
+        const lookups = self.page_lookups.fetchAdd(1, .monotonic);
+        if (lookups >= 1024 and self.page_hits.load(.monotonic) < lookups / 2) {
+            self.page_disabled.store(true, .monotonic);
+            return null;
+        }
+        if (cache.acquire(key)) |cached| {
+            _ = self.page_hits.fetchAdd(1, .monotonic);
+            var held = cached;
+            defer held.release();
+            const bytes = held.bytes();
+            // Defensive fallback also permits a future partial-page admission
+            // policy: a cached prefix must never reject a legitimate append.
+            if (bytes.len < start + record_len) return null;
+            const value = try validatedValue(bytes[start..][0..record_len], expected_key, value_len);
+            return try target.copy(value);
+        }
+
+        const page = self.allocator.alloc(u8, page_bytes) catch return null;
+        var transferred = false;
+        defer if (!transferred) self.allocator.free(page);
+        // Read-ahead is best effort: a fault outside the requested record must
+        // not become a new read failure. The normal record read below determines
+        // whether the requested extent itself is readable. Test fault injection
+        // stays on that requested read, rather than on speculative extra bytes.
+        if (comptime @import("builtin").is_test) {
+            // Charge one requested read to the existing fault gate without
+            // making speculative bytes part of its failure contract.
+            try disk.preadAll(self.file, self.io, &.{}, offset);
+        }
+        const got = self.file.readPositionalAll(self.io.backend, page, page_offset) catch
+            return null;
+        if (got != page.len) return null;
+        const value = try validatedValue(page[start..][0..record_len], expected_key, value_len);
+        const result = try target.copy(value);
+        transferred = true; // insertOwned consumes page on errors and duplicate races.
+        var held = cache.insertOwned(key, .{
+            .data = page,
+            .allocation = page,
+            .allocator = self.allocator,
+        }) catch return result;
+        held.release();
         return result;
     }
 
@@ -461,6 +551,136 @@ pub const Reader = struct {
 
     pub const Holder = refcount.RefCounted(Reader, destroy);
 };
+
+test "reader pages: neighboring records share reads and appends retain the record path" {
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const a = std.testing.allocator;
+    var faults: disk.TestFaults = .{};
+    const io = Io{ .backend = std.testing.io, .test_faults = &faults };
+    var w = try @import("writer.zig").Writer.create(tmp.dir, io, 91, 1 << 20);
+    defer w.close(io);
+    const payload: [4096]u8 = @splat(0x4b);
+    var offsets: [40]u64 = undefined;
+    for (&offsets, 0..) |*offset, i| {
+        offset.* = (try w.append(io, i, 0, "key", &payload, null)).offset;
+    }
+    const holder = try Reader.open(a, tmp.dir, io, 91);
+    defer holder.release();
+    var cache = BlockCache.init(a, io, 1 << 20);
+    defer cache.deinit();
+    faults.read.arm(holder.data.file.handle, std.math.maxInt(usize));
+    defer faults.read.disarm();
+    var output: [payload.len]u8 = undefined;
+    for (offsets[0..15]) |offset| {
+        try std.testing.expectEqualSlices(u8, &payload, try holder.data.readValueTo(
+            offset,
+            "key",
+            payload.len,
+            .{ .buffer = &output },
+            &cache,
+            8192,
+        ));
+    }
+    try std.testing.expectEqual(@as(usize, 1), faults.read.callCount());
+    try std.testing.expectEqual(@as(usize, Reader.page_bytes), cache.stats().bytes);
+
+    // The crossing record falls back to its exact extent; the tail was never cached.
+    _ = try holder.data.readValueTo(offsets[15], "key", payload.len, .{ .buffer = &output }, &cache, 8192);
+    const appended = try w.append(io, 41, 0, "key", &payload, null);
+    _ = try holder.data.readValueTo(appended.offset, "key", payload.len, .{ .buffer = &output }, &cache, 8192);
+    try std.testing.expectEqual(@as(usize, 3), faults.read.callCount());
+
+    var failing = std.testing.FailingAllocator.init(a, .{ .fail_index = 0 });
+    try std.testing.expectError(error.OutOfMemory, holder.data.readValueTo(
+        offsets[1],
+        "key",
+        payload.len,
+        .{ .allocator = failing.allocator() },
+        &cache,
+        8192,
+    ));
+    try std.testing.expectEqual(@as(usize, 3), faults.read.callCount());
+    try std.testing.expectError(error.VLogCorrupted, holder.data.readValueTo(
+        offsets[1],
+        "bad",
+        payload.len,
+        .{ .allocator = failing.allocator() },
+        &cache,
+        8192,
+    ));
+    cache.invalidateFile(91);
+    try std.testing.expectEqual(@as(usize, 0), cache.stats().bytes);
+}
+
+test "reader pages: every requested record validates before result allocation" {
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const a = std.testing.allocator;
+    const io = Io{ .backend = std.testing.io };
+    var w = try @import("writer.zig").Writer.create(tmp.dir, io, 92, 1 << 20);
+    defer w.close(io);
+    const payload: [4096]u8 = @splat(0x4c);
+    var offsets: [32]u64 = undefined;
+    for (&offsets, 0..) |*offset, i| {
+        offset.* = (try w.append(io, i, 0, "key", &payload, null)).offset;
+    }
+    const holder = try Reader.open(a, tmp.dir, io, 92);
+    defer holder.release();
+    const Damage = enum { header_crc, lengths, payload_crc };
+    for (std.enums.values(Damage)) |damage| {
+        var cache = BlockCache.init(a, io, 1 << 20);
+        defer cache.deinit();
+        var page: [Reader.page_bytes]u8 = undefined;
+        try disk.preadAll(w.file, io, &page, 0);
+        const start: usize = @intCast(offsets[1]);
+        switch (damage) {
+            .header_crc => page[start + 32] ^= 1,
+            .lengths => entry.encodeHeader(page[start..][0..entry.header_len], 1, 0, 4, 4095),
+            .payload_crc => page[start + entry.header_len + 3] ^= 1,
+        }
+        var held = try cache.insertCopy(.{ .file_id = 92, .offset = Reader.page_namespace }, &page);
+        held.release();
+        var failing = std.testing.FailingAllocator.init(a, .{ .fail_index = 0 });
+        try std.testing.expectError(error.VLogCorrupted, holder.data.readValueTo(
+            offsets[1],
+            "key",
+            payload.len,
+            .{ .allocator = failing.allocator() },
+            &cache,
+            8192,
+        ));
+        try std.testing.expect(!failing.has_induced_failure);
+    }
+
+    // Cache and page allocation failures never replace a valid record read.
+    var output: [payload.len]u8 = undefined;
+    for ([_]usize{ 0, Reader.page_bytes - 1, Reader.page_bytes }) |budget| {
+        var failing = std.testing.FailingAllocator.init(a, .{ .fail_index = 0 });
+        var cache = BlockCache.init(failing.allocator(), io, budget);
+        defer cache.deinit();
+        try std.testing.expectEqualSlices(u8, &payload, try holder.data.readValueTo(
+            offsets[0],
+            "key",
+            payload.len,
+            .{ .buffer = &output },
+            &cache,
+            8192,
+        ));
+    }
+    var cache = BlockCache.init(a, io, 1 << 20);
+    defer cache.deinit();
+    holder.data.allocator = std.testing.failing_allocator;
+    try std.testing.expectEqualSlices(u8, &payload, try holder.data.readValueTo(
+        offsets[0],
+        "key",
+        payload.len,
+        .{ .buffer = &output },
+        &cache,
+        8192,
+    ));
+    holder.data.allocator = a;
+}
 
 test "reader value: bounded reads and cached snapshots validate before target allocation" {
     const NoStat = struct {

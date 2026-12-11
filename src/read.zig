@@ -89,8 +89,9 @@ pub const View = struct {
     version: ?*ReadVersion.Holder = null,
     files_prepared: bool = false,
 
-    /// Caller holds write_mutex. Capturing allocates nothing and owns one
-    /// active-read pin plus either a MemTable or immutable-version reference.
+    /// Caller holds write_mutex. Capture allocates nothing. MemTable hits and
+    /// possible SST hits own one active-read pin and a storage reference;
+    /// a proven miss borrows nothing and needs no pin.
     pub fn captureLocked(db: *Db, key: []const u8) !View {
         var view = View{ .snapshot = db.last_seq.load(.acquire) };
         if (db.memtables.acquireEntry(key, view.snapshot)) |found| {
@@ -100,6 +101,12 @@ pub const View = struct {
                 view.mem_value = found.entry.value;
             }
             _ = db.active_reads.fetchAdd(1, .acq_rel);
+            return view;
+        }
+        // Check only after all MemTables: later writes can extend SST bounds.
+        // The range is inspected under write_mutex and no metadata escapes.
+        if (!db.read_version.data.mayContain(key)) {
+            view.deleted = true;
             return view;
         }
         db.read_version.acquire();
@@ -147,7 +154,14 @@ pub const View = struct {
     }
 
     pub fn deinit(self: *View, db: *Db) void {
+        // Derive this before releasing either holder. Scans also use View with
+        // a version reference, so they retain the ordinary active-read contract.
+        const pinless = self.mem_holder == null and self.version == null;
         self.files.deinit(db.internal_allocator);
+        if (pinless) {
+            self.* = undefined;
+            return;
+        }
         if (self.mem_holder) |holder| {
             holder.release();
         }
@@ -620,4 +634,234 @@ test "get: cached external values retain ownership identity and latest-version v
     try db.delete("key");
     try std.testing.expect((try db.get("key")) == null);
     try std.testing.expectEqualSlices(u8, &old, first);
+}
+
+test "read views: terminal misses own no pins and do not cache absence across writes" {
+    const alloc = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{ .iterate = true });
+    defer tmp.cleanup();
+    var db = try Db.open(
+        alloc,
+        Io{ .backend = std.testing.io },
+        tmp.dir,
+        .{ .durability = .async, .automatic_gc = false },
+    );
+    defer db.deinit();
+
+    // No SSTs is distinct from a version containing an empty user key.
+    for ([_][]const u8{ "", "missing" }) |key| {
+        var miss = blk: {
+            db.write_mutex.lockUncancelable(db.io);
+            defer db.write_mutex.unlock(db.io);
+            break :blk try View.captureLocked(&db, key);
+        };
+        defer miss.deinit(&db);
+        try std.testing.expect(miss.deleted);
+        try std.testing.expect(miss.mem_holder == null and miss.version == null);
+        try std.testing.expectEqual(@as(u32, 1), db.read_version.refCount());
+        try std.testing.expectEqual(@as(usize, 0), db.active_reads.load(.acquire));
+        try std.testing.expect((try miss.get(&db, key)) == null);
+    }
+    try std.testing.expectEqual(@as(usize, 0), db.active_reads.load(.acquire));
+
+    try db.put("middle", "sst");
+    try db.flush();
+    for ([_][]const u8{ "", "\xff" }) |key| {
+        var miss = blk: {
+            db.write_mutex.lockUncancelable(db.io);
+            defer db.write_mutex.unlock(db.io);
+            break :blk try View.captureLocked(&db, key);
+        };
+        defer miss.deinit(&db);
+        try std.testing.expect(miss.deleted);
+        try std.testing.expect(miss.mem_holder == null and miss.version == null);
+        try std.testing.expectEqual(@as(u32, 1), db.read_version.refCount());
+        try std.testing.expectEqual(@as(usize, 0), db.active_reads.load(.acquire));
+
+        try db.put(key, "new");
+        const got = (try db.get(key)).?;
+        defer alloc.free(got);
+        try std.testing.expectEqualStrings("new", got);
+        try db.flush();
+        // The old snapshot remains absent after its version was destroyed.
+        try std.testing.expect((try miss.get(&db, key)) == null);
+        const persisted = (try db.get(key)).?;
+        defer alloc.free(persisted);
+        try std.testing.expectEqualStrings("new", persisted);
+    }
+    try std.testing.expectEqual(@as(usize, 0), db.active_reads.load(.acquire));
+}
+
+test "read views: SST bounds cannot hide current or immutable values tombstones and snapshots" {
+    const alloc = std.testing.allocator;
+    for ([_][]const u8{ "", "\xff" }) |key| {
+        var tmp = std.testing.tmpDir(.{ .iterate = true });
+        defer tmp.cleanup();
+        var db = try Db.open(
+            alloc,
+            Io{ .backend = std.testing.io },
+            tmp.dir,
+            .{ .durability = .async, .automatic_gc = false },
+        );
+        defer db.deinit();
+        try db.put("middle", "sst");
+        try db.flush();
+        try std.testing.expect(!db.read_version.data.mayContain(key));
+
+        var views: [4]View = undefined;
+        var held: usize = 0;
+        defer while (held > 0) {
+            held -= 1;
+            views[held].deinit(&db);
+        };
+        try db.put(key, "old");
+        const old_sequence = db.last_seq.load(.acquire);
+        {
+            db.write_mutex.lockUncancelable(db.io);
+            defer db.write_mutex.unlock(db.io);
+            views[held] = try View.captureLocked(&db, key);
+            held += 1;
+        }
+        try db.delete(key);
+        {
+            db.write_mutex.lockUncancelable(db.io);
+            defer db.write_mutex.unlock(db.io);
+            views[held] = try View.captureLocked(&db, key);
+            held += 1;
+            try db.freezeCurrent(db.last_seq.load(.acquire));
+            // The worker cannot remove this immutable while write_mutex is held.
+            views[held] = try View.captureLocked(&db, key);
+            held += 1;
+            const current_sequence = db.last_seq.load(.acquire);
+            db.last_seq.store(old_sequence, .release);
+            defer db.last_seq.store(current_sequence, .release);
+            views[held] = try View.captureLocked(&db, key);
+            held += 1;
+        }
+
+        for (views) |view| {
+            try std.testing.expect(view.mem_holder != null);
+            try std.testing.expect(view.version == null);
+        }
+        try std.testing.expectEqual(@as(usize, 4), db.active_reads.load(.acquire));
+        try db.put(key, "new");
+        try db.flush();
+        for ([_]usize{ 0, 3 }) |i| {
+            const old = (try views[i].get(&db, key)).?;
+            defer alloc.free(old);
+            try std.testing.expectEqualStrings("old", old);
+            try std.testing.expectEqual(old_sequence, views[i].snapshot);
+        }
+        for ([_]usize{ 1, 2 }) |i| {
+            try std.testing.expect(views[i].deleted);
+            try std.testing.expect((try views[i].get(&db, key)) == null);
+        }
+        const latest = (try db.get(key)).?;
+        defer alloc.free(latest);
+        try std.testing.expectEqualStrings("new", latest);
+    }
+}
+
+test "read views: pinless misses preserve version scan pins and deferred SST reclamation" {
+    const alloc = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{ .iterate = true });
+    defer tmp.cleanup();
+    var db = try Db.open(
+        alloc,
+        Io{ .backend = std.testing.io },
+        tmp.dir,
+        .{
+            .durability = .async,
+            .automatic_gc = false,
+            .l0_compaction_trigger = 100,
+        },
+    );
+    defer db.deinit();
+    try db.put("key", "old");
+    try db.flush();
+    var hit = blk: {
+        db.write_mutex.lockUncancelable(db.io);
+        defer db.write_mutex.unlock(db.io);
+        break :blk try View.captureLocked(&db, "key");
+    };
+    var hit_held = true;
+    defer if (hit_held) hit.deinit(&db);
+    const version = hit.version.?;
+    try std.testing.expectEqual(@as(u32, 2), version.refCount());
+
+    {
+        var scan = try @import("scan_view.zig").View.capture(&db);
+        defer scan.deinit(&db);
+        try std.testing.expect(scan.pin.version == version);
+        try std.testing.expectEqual(@as(u32, 3), version.refCount());
+        try std.testing.expectEqual(@as(usize, 2), db.active_reads.load(.acquire));
+    }
+    try std.testing.expectEqual(@as(u32, 2), version.refCount());
+    try std.testing.expectEqual(@as(usize, 1), db.active_reads.load(.acquire));
+    try db.put("key", "new");
+    try db.flush();
+    db.options.l0_compaction_trigger = 2;
+    try db.collectGarbage();
+    try std.testing.expect(db.retired_tables_pending.load(.acquire));
+    try std.testing.expectEqual(@as(u32, 1), version.refCount());
+
+    {
+        var miss = blk: {
+            db.write_mutex.lockUncancelable(db.io);
+            defer db.write_mutex.unlock(db.io);
+            break :blk try View.captureLocked(&db, "zzz");
+        };
+        defer miss.deinit(&db);
+        try std.testing.expect(miss.version == null and miss.mem_holder == null);
+        try std.testing.expect((try miss.get(&db, "zzz")) == null);
+    }
+    try std.testing.expectEqual(@as(usize, 1), db.active_reads.load(.acquire));
+    try std.testing.expect(db.retired_tables_pending.load(.acquire));
+    const old = (try hit.get(&db, "key")).?;
+    defer alloc.free(old);
+    try std.testing.expectEqualStrings("old", old);
+    hit.deinit(&db);
+    hit_held = false;
+    try std.testing.expectEqual(@as(usize, 0), db.active_reads.load(.acquire));
+    try std.testing.expect(!db.retired_tables_pending.load(.acquire));
+    try std.testing.expectEqual(@as(usize, 0), db.obsolete_ssts.items.len);
+}
+
+test "read views: range gaps and files newer than the snapshot retain conservative version pins" {
+    const alloc = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{ .iterate = true });
+    defer tmp.cleanup();
+    var db = try Db.open(
+        alloc,
+        Io{ .backend = std.testing.io },
+        tmp.dir,
+        .{ .durability = .async, .automatic_gc = false },
+    );
+    defer db.deinit();
+    try db.put("a", "first");
+    try db.put("z", "last");
+    try db.flush();
+
+    for ([_]bool{ false, true }) |older_snapshot| {
+        var view = blk: {
+            db.write_mutex.lockUncancelable(db.io);
+            defer db.write_mutex.unlock(db.io);
+            const latest = db.last_seq.load(.acquire);
+            defer db.last_seq.store(latest, .release);
+            if (older_snapshot) {
+                db.last_seq.store(0, .release);
+            }
+            break :blk try View.captureLocked(&db, "middle");
+        };
+        defer view.deinit(&db);
+        try std.testing.expect(!view.deleted);
+        try std.testing.expect(view.version == db.read_version);
+        try std.testing.expectEqual(@as(u32, 2), db.read_version.refCount());
+        try std.testing.expectEqual(@as(usize, 1), db.active_reads.load(.acquire));
+        try view.prepareFiles(&db, "middle");
+        try std.testing.expectEqual(@as(usize, if (older_snapshot) 0 else 1), view.files.len);
+        try std.testing.expect((try view.get(&db, "middle")) == null);
+    }
+    try std.testing.expectEqual(@as(usize, 0), db.active_reads.load(.acquire));
+    try std.testing.expectEqual(@as(u32, 1), db.read_version.refCount());
 }

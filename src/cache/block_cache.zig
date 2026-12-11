@@ -1,4 +1,5 @@
-//! Byte-budgeted cache of immutable SST blocks and validated VLog records.
+//! Byte-budgeted cache of immutable SST blocks, VLog records, and raw VLog pages.
+//! Raw pages require per-record validation before exposing a requested value.
 //! Shared concurrent use requires an allocator that supports concurrent calls.
 
 const std = @import("std");

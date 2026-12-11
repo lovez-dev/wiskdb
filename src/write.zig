@@ -32,6 +32,40 @@ inline fn beginWriteLocked(db: *Db) !void {
     }
 }
 
+/// Choose one representation for the entire batch before sequence allocation or
+/// VLog appends. Full-value WALs are independently recoverable; larger batches
+/// retain pointer records and their original VLog-before-WAL barrier.
+fn walCoversValues(db: *const Db, ops: []const Op) !bool {
+    var full_len: usize = 12;
+    var fits = true;
+    for (ops) |op| {
+        const key = switch (op) {
+            .put => |p| p.key,
+            .del => |key| key,
+        };
+        if (key.len > std.math.maxInt(u32)) return error.KeyTooLarge;
+        const value_len = switch (op) {
+            .put => |p| p.value.len,
+            .del => 0,
+        };
+        if (value_len > std.math.maxInt(u32)) return error.ValueTooLarge;
+        const record_len = std.math.add(usize, 28, key.len) catch {
+            fits = false;
+            continue;
+        };
+        const len = std.math.add(usize, record_len, value_len) catch {
+            fits = false;
+            continue;
+        };
+        full_len = std.math.add(usize, full_len, len) catch {
+            fits = false;
+            continue;
+        };
+        fits = fits and full_len <= replay.replay_buf_len;
+    }
+    return db.options.durability == .sync and fits;
+}
+
 inline fn encodeOneLocked(
     db: *Db,
     batch: *std.ArrayListUnmanaged(u8),
@@ -42,6 +76,7 @@ inline fn encodeOneLocked(
     grouped: bool,
     registered_vlog: *?u64,
     known_checksum: ?u32,
+    wal_covers_values: bool,
 ) !void {
     var hdr: [28]u8 = @splat(0);
     var key: []const u8 = "";
@@ -81,8 +116,15 @@ inline fn encodeOneLocked(
                     try db.vlog.registerReplayable(db.io, ptr_out.*.file_id, db.wal_id);
                     registered_vlog.* = ptr_out.*.file_id;
                 }
-                coding.putU64(hdr[12..20], ptr_out.*.file_id);
-                coding.putU32(hdr[20..24], @intCast(ptr_out.*.offset));
+                if (wal_covers_values) {
+                    // Runtime entries still use real VLog pointers. Recovery may
+                    // rebuild these as inline entries using the existing format.
+                    coding.putU32(hdr[0..4], 0b010);
+                    inline_bytes = p.value;
+                } else {
+                    coding.putU64(hdr[12..20], ptr_out.*.file_id);
+                    coding.putU32(hdr[20..24], @intCast(ptr_out.*.offset));
+                }
             }
         },
     }
@@ -117,12 +159,17 @@ inline fn publishOneLocked(
     }
 }
 
-inline fn appendWalLocked(db: *Db, batch: *const std.ArrayListUnmanaged(u8), last: u64) !void {
+inline fn appendWalLocked(
+    db: *Db,
+    batch: *const std.ArrayListUnmanaged(u8),
+    last: u64,
+    wal_covers_values: bool,
+) !void {
     const synchronous = db.options.durability == .sync;
     if (synchronous) {
-        // A persisted watermark must never reference unsynced external values.
-        // Complete this barrier before either frame can reach the WAL.
-        try db.vlog.sync(db.io);
+        // Pointer WALs depend on durable VLogs; full-value WALs recover without
+        // them. Publication of pointer SSTs has its own unconditional barrier.
+        if (!wal_covers_values) try db.vlog.sync(db.io);
         if (batch.items.len <= wf.max_payload_len) {
             return db.wal.appendWithSynced(db.io, batch.items, last);
         }
@@ -149,7 +196,7 @@ inline fn appendWalLocked(db: *Db, batch: *const std.ArrayListUnmanaged(u8), las
 
 inline fn commitWriteLocked(db: *Db, last: u64) !void {
     if (db.options.durability == .sync) {
-        // appendWalLocked already emitted the watermark after the VLog barrier.
+        // appendWalLocked emitted a watermark backed by values or durable references.
         // Publish the durable sequence only after MemTable insertion and every
         // persistence barrier succeeds, just as syncThrough does.
         try db.wal.sync(db.io);
@@ -165,6 +212,7 @@ inline fn commitWriteLocked(db: *Db, last: u64) !void {
 }
 
 inline fn writeSingleOpLocked(db: *Db, op: Op, known_checksum: ?u32) !void {
+    const wal_covers_values = try walCoversValues(db, &.{op});
     if (db.next_seq.load(.monotonic) > std.math.maxInt(u64) - 1) {
         return error.BatchTooLarge;
     }
@@ -198,12 +246,13 @@ inline fn writeSingleOpLocked(db: *Db, op: Op, known_checksum: ?u32) !void {
         false,
         &registered_vlog,
         known_checksum,
+        wal_covers_values,
     );
     if (batch.items.len > replay.replay_buf_len) {
         return error.BatchTooLarge;
     }
     wal_started = true;
-    try appendWalLocked(db, batch, first);
+    try appendWalLocked(db, batch, first, wal_covers_values);
     try publishOneLocked(db, op, first, ptr, checksum);
     try commitWriteLocked(db, first);
 }
@@ -244,6 +293,7 @@ fn writeUnqueued(db: *Db, ops: []const Op, prepared_checksums: ?[]const u32) !vo
         db.write_cond.broadcast(db.io);
     };
 
+    const wal_covers_values = try walCoversValues(db, ops);
     if (db.next_seq.load(.monotonic) > std.math.maxInt(u64) - ops.len) {
         return error.BatchTooLarge;
     }
@@ -362,6 +412,7 @@ fn writeUnqueued(db: *Db, ops: []const Op, prepared_checksums: ?[]const u32) !vo
             grouped,
             &registered_vlog,
             if (prepared_checksums) |values| values[i] else null,
+            wal_covers_values,
         );
     }
 
@@ -371,7 +422,7 @@ fn writeUnqueued(db: *Db, ops: []const Op, prepared_checksums: ?[]const u32) !vo
     }
 
     wal_started = true;
-    try appendWalLocked(db, batch, my_last);
+    try appendWalLocked(db, batch, my_last, wal_covers_values);
 
     for (ops, 0..) |op, i| {
         try publishOneLocked(db, op, first + i, ptrs[i], checksums[i]);
@@ -806,8 +857,13 @@ test "synchronous WAL: failed barriers never acknowledge or expose a batch" {
             .wal_sync => faults.sync.arm(db.wal.file.handle, 0),
             .wal_directory => faults.directory_sync.arm(db.wal_dir.handle, 0),
         }
-        const value: [600]u8 = @splat('v');
-        try std.testing.expectError(error.InputOutput, db.put("unacknowledged", &value));
+        // Only a batch that cannot fit full values needs the old presync.
+        // Keep fault coverage of that fallback rather than weakening the check.
+        const len: usize = if (failure == .vlog_sync) replay.replay_buf_len + 1 else 600;
+        const value = try std.testing.allocator.alloc(u8, len);
+        defer std.testing.allocator.free(value);
+        @memset(value, 'v');
+        try std.testing.expectError(error.InputOutput, db.put("unacknowledged", value));
         faults.sync.disarm();
         faults.write.disarm();
         faults.directory_sync.disarm();
@@ -860,4 +916,288 @@ test "synchronous WAL: MemTable allocation failure leaves watermark unacknowledg
     try std.testing.expect((try reader.next(io)).? == .batch);
     try std.testing.expectEqual(@as(u64, 1), (try reader.next(io)).?.synced);
     try std.testing.expect((try reader.next(io)) == null);
+}
+
+test "full-value WAL: sync uses one WAL barrier while runtime entries remain external" {
+    const disk = @import("io/io.zig");
+    var faults: disk.TestFaults = .{};
+    const io = Io{ .backend = std.testing.io, .test_faults = &faults };
+    var tmp = std.testing.tmpDir(.{ .iterate = true });
+    defer tmp.cleanup();
+    var db = try Db.open(std.testing.allocator, io, tmp.dir, .{
+        .durability = .sync,
+        .automatic_gc = false,
+    });
+    defer db.deinit();
+    const value: [4096]u8 = @splat('v');
+
+    faults.sync.arm(db.vlog.writer.file.handle, 0);
+    try db.put("one", &value);
+    try std.testing.expectEqual(@as(usize, 0), faults.sync.callCount());
+    faults.sync.arm(db.wal.file.handle, std.math.maxInt(usize));
+    const ops = [_]Op{
+        .{ .put = .{ .key = "two", .value = &value } },
+        .{ .put = .{ .key = "inline", .value = "small" } },
+        .{ .del = "gone" },
+    };
+    try writeBatch(&db, &ops);
+    try std.testing.expectEqual(@as(usize, 1), faults.sync.callCount());
+    faults.sync.disarm();
+    try std.testing.expect(db.vlog.writer.content_dirty);
+    const header = try ivfmt.Header.decode(db.memtables.current.data.get(
+        "two",
+        db.last_seq.load(.acquire),
+    ).?);
+    try std.testing.expect(!header.isInline());
+    try std.testing.expectEqual(db.vlog.writer.file_id, header.file_id);
+    try std.testing.expect(db.vlog.replayableProtected(db.io, header.file_id, db.wal_id));
+    try expectBatch(&db, &ops);
+    try db.sync();
+    try std.testing.expect(!db.vlog.writer.content_dirty);
+}
+
+test "full-value WAL: acknowledged mixed batch survives loss of unsynced VLog bytes" {
+    const disk = @import("io/io.zig");
+    const io = Io{ .backend = std.testing.io };
+    var tmp = std.testing.tmpDir(.{ .iterate = true });
+    defer tmp.cleanup();
+    const value: [4096]u8 = @splat('r');
+    const ops = [_]Op{
+        .{ .put = .{ .key = "external", .value = &value } },
+        .{ .put = .{ .key = "inline", .value = "small" } },
+        .{ .del = "deleted" },
+        .{ .put = .{ .key = "external-two", .value = &value } },
+    };
+    {
+        var db = try Db.open(std.testing.allocator, io, tmp.dir, .{
+            .durability = .sync,
+            .automatic_gc = false,
+        });
+        defer db.deinit();
+        try db.put("deleted", "before");
+        try writeBatch(&db, &ops);
+        try std.testing.expectEqual(@as(u64, 5), db.durable_seq.load(.acquire));
+        try std.testing.expect(db.vlog.writer.content_dirty);
+
+        // Explicit power-loss model: discard every unsynced VLog byte while
+        // retaining the successfully synced WAL. A kill alone cannot model this.
+        try db.vlog.writer.file.setLength(io.backend, 0);
+        try disk.fsync(db.vlog.writer.file, io);
+        db.worker.waitIdle();
+        db.write_mutex.lockUncancelable(io);
+        db.background_error = error.WriteFailed;
+        db.write_mutex.unlock(io);
+        // Terminal cleanup closes handles without syncThrough or SST publication.
+        try std.testing.expectError(error.WriteFailed, db.close());
+    }
+    var reopened = try Db.open(std.testing.allocator, io, tmp.dir, .{
+        .durability = .sync,
+        .automatic_gc = false,
+    });
+    defer reopened.deinit();
+    try expectBatch(&reopened, &ops);
+}
+
+test "full-value WAL: durable watermark never bypasses VLog publication barriers" {
+    const disk = @import("io/io.zig");
+    const Barrier = enum { explicit_sync, flush, close };
+    for ([_]Barrier{ .explicit_sync, .flush, .close }) |barrier| {
+        var faults: disk.TestFaults = .{};
+        const io = Io{ .backend = std.testing.io, .test_faults = &faults };
+        var tmp = std.testing.tmpDir(.{ .iterate = true });
+        defer tmp.cleanup();
+        var db = try Db.open(std.testing.allocator, io, tmp.dir, .{
+            .durability = .sync,
+            .automatic_gc = false,
+        });
+        defer db.deinit();
+        const value: [4096]u8 = @splat('b');
+        try db.put("durable", &value);
+        const wal_end = db.wal.end;
+        const manifest_len = try db.manifest_writer.file.length(io.backend);
+        var wal_name_buf: [32]u8 = undefined;
+        const wal_name = try std.fmt.bufPrint(&wal_name_buf, "{d:0>6}.wal", .{db.wal_id});
+        faults.sync.arm(db.vlog.writer.file.handle, 0);
+        switch (barrier) {
+            .explicit_sync => try std.testing.expectError(error.InputOutput, db.sync()),
+            .flush => try std.testing.expectError(error.InputOutput, db.flush()),
+            .close => try std.testing.expectError(error.InputOutput, db.close()),
+        }
+        try std.testing.expectEqual(@as(usize, 1), faults.sync.callCount());
+        faults.sync.disarm();
+        if (!db.closed) {
+            try std.testing.expectEqual(wal_end, db.wal.end);
+            try std.testing.expectEqual(
+                manifest_len,
+                try db.manifest_writer.file.length(io.backend),
+            );
+            try std.testing.expectEqual(@as(usize, 0), db.memtables.immutableCount());
+            // A failed explicit flush remains retryable. Preserve the failed
+            // boundary for recovery rather than letting cleanup retry it.
+            db.write_mutex.lockUncancelable(io);
+            db.background_error = error.InputOutput;
+            db.write_mutex.unlock(io);
+            try std.testing.expectError(error.InputOutput, db.close());
+        }
+        var wal_dir = try tmp.dir.openDir(io.backend, "wal", .{});
+        defer wal_dir.close(io.backend);
+        try wal_dir.access(io.backend, wal_name, .{});
+        var sst_dir = try tmp.dir.openDir(io.backend, "sst", .{ .iterate = true });
+        defer sst_dir.close(io.backend);
+        var entries = sst_dir.iterate();
+        try std.testing.expect((try entries.next(io.backend)) == null);
+
+        var reopened = try Db.open(std.testing.allocator, io, tmp.dir, .{
+            .durability = .sync,
+            .automatic_gc = false,
+        });
+        defer reopened.deinit();
+        try expectBatch(&reopened, &.{.{ .put = .{ .key = "durable", .value = &value } }});
+    }
+}
+
+test "full-value WAL: exact replay capacity fits and oversized batches retain pointer encoding" {
+    const disk = @import("io/io.zig");
+    const allocator = std.testing.allocator;
+    const lengths = [_]usize{
+        replay.replay_buf_len - 41,
+        replay.replay_buf_len - 40,
+        replay.replay_buf_len + 1,
+    };
+    for (lengths) |len| {
+        var faults: disk.TestFaults = .{};
+        const io = Io{ .backend = std.testing.io, .test_faults = &faults };
+        var tmp = std.testing.tmpDir(.{ .iterate = true });
+        defer tmp.cleanup();
+        var db = try Db.open(allocator, io, tmp.dir, .{
+            .durability = .sync,
+            .automatic_gc = false,
+            .write_buffer_size = 16 * 1024 * 1024,
+        });
+        defer db.deinit();
+        const value = try allocator.alloc(u8, len);
+        defer allocator.free(value);
+        @memset(value, 'l');
+        faults.sync.arm(db.vlog.writer.file.handle, std.math.maxInt(usize));
+        try db.put("k", value);
+        const full = len == replay.replay_buf_len - 41;
+        try std.testing.expectEqual(@as(usize, if (full) 0 else 1), faults.sync.callCount());
+        faults.sync.disarm();
+        const buf = try allocator.alloc(u8, replay.replay_buf_len);
+        defer allocator.free(buf);
+        var reader = @import("wal/reader.zig").Replay.init(db.wal.file, buf);
+        const batch = (try reader.next(io)).?.batch;
+        try std.testing.expectEqual(@as(usize, if (full) replay.replay_buf_len else 41), batch.len);
+        try std.testing.expectEqual(@as(u8, if (full) 2 else 0), batch[12]);
+        try std.testing.expectEqual(
+            @as(u64, if (full) 0 else db.vlog.writer.file_id),
+            coding.getU64(batch[24..32]),
+        );
+        try expectBatch(&db, &.{.{ .put = .{ .key = "k", .value = value } }});
+        try db.flush();
+        try expectBatch(&db, &.{.{ .put = .{ .key = "k", .value = value } }});
+    }
+}
+
+test "full-value WAL: batch-wide fallback and asynchronous modes preserve pointer records" {
+    const allocator = std.testing.allocator;
+    for ([_]dbz.Durability{ .sync, .async, .interval }) |mode| {
+        var tmp = std.testing.tmpDir(.{ .iterate = true });
+        defer tmp.cleanup();
+        const io = Io{ .backend = std.testing.io };
+        var db = try Db.open(allocator, io, tmp.dir, .{
+            .durability = mode,
+            .automatic_gc = false,
+            .sync_interval_ns = 60 * std.time.ns_per_s,
+        });
+        defer db.deinit();
+        const value = try allocator.alloc(u8, replay.replay_buf_len / 2);
+        defer allocator.free(value);
+        @memset(value, 'f');
+        const ops = [_]Op{
+            .{ .put = .{ .key = "a", .value = value } },
+            .{ .put = .{ .key = "i", .value = "inline" } },
+            .{ .del = "d" },
+            .{ .put = .{ .key = "b", .value = value } },
+        };
+        try writeBatch(&db, &ops);
+        var buf: [1024]u8 = undefined;
+        var reader = @import("wal/reader.zig").Replay.init(db.wal.file, &buf);
+        const batch = (try reader.next(io)).?.batch;
+        try std.testing.expectEqual(@as(u8, 0), batch[12]);
+        try std.testing.expectEqual(db.vlog.writer.file_id, coding.getU64(batch[24..32]));
+        try expectBatch(&db, &ops);
+        // Also prove small external values stay pointer-encoded outside sync mode.
+        if (mode != .sync) {
+            const small = [_]Op{.{ .put = .{ .key = "small", .value = value[0..4096] } }};
+            try writeBatch(&db, &small);
+            const second = (try reader.next(io)).?.batch;
+            try std.testing.expectEqual(@as(u8, 0), second[12]);
+        }
+    }
+}
+
+test "full-value WAL: rotation persists old files and protects real runtime pointers" {
+    const disk = @import("io/io.zig");
+    const allocator = std.testing.allocator;
+    var faults: disk.TestFaults = .{};
+    const io = Io{ .backend = std.testing.io, .test_faults = &faults };
+    var tmp = std.testing.tmpDir(.{ .iterate = true });
+    defer tmp.cleanup();
+    var db = try Db.open(allocator, io, tmp.dir, .{
+        .durability = .sync,
+        .automatic_gc = false,
+        .vlog_file_size = @import("vlog/manager.zig").min_file_size,
+    });
+    defer db.deinit();
+    const large = try allocator.alloc(u8, @intCast(db.options.vlog_file_size - 100));
+    defer allocator.free(large);
+    @memset(large, 'o');
+    const small: [4096]u8 = @splat('n');
+    const ops = [_]Op{
+        .{ .put = .{ .key = "old", .value = large } },
+        .{ .put = .{ .key = "new", .value = &small } },
+    };
+    const old_id = db.vlog.writer.file_id;
+    faults.sync.arm(db.vlog.writer.file.handle, std.math.maxInt(usize));
+    try writeBatch(&db, &ops);
+    try std.testing.expectEqual(@as(usize, 1), faults.sync.callCount());
+    faults.sync.disarm();
+    try std.testing.expect(db.vlog.writer.file_id > old_id);
+    try std.testing.expect(db.vlog.writer.content_dirty);
+    try std.testing.expect(db.vlog.replayableProtected(io, old_id, db.wal_id));
+    try std.testing.expect(db.vlog.replayableProtected(io, db.vlog.writer.file_id, db.wal_id));
+    try expectBatch(&db, &ops);
+    try db.flush();
+    try std.testing.expect(!db.vlog.writer.content_dirty);
+    try expectBatch(&db, &ops);
+    try db.collectGarbage();
+    try expectBatch(&db, &ops);
+}
+
+test "full-value WAL: invalid lengths fail before sequence allocation and VLog appends" {
+    if (@bitSizeOf(usize) <= 32) return;
+    var tmp = std.testing.tmpDir(.{ .iterate = true });
+    defer tmp.cleanup();
+    var db = try Db.open(std.testing.allocator, .{ .backend = std.testing.io }, tmp.dir, .{
+        .durability = .sync,
+        .automatic_gc = false,
+    });
+    defer db.deinit();
+    // This slice is metadata only: no encoder or checksum may inspect it.
+    const byte: u8 = 0;
+    const invalid = @as([*]const u8, @ptrCast(&byte))[0 .. @as(usize, std.math.maxInt(u32)) + 1];
+    const next = db.next_seq.load(.monotonic);
+    const size = db.vlog.writer.size;
+    try std.testing.expectError(error.KeyTooLarge, writeUnqueued(&db, &.{
+        .{ .put = .{ .key = "valid-first", .value = "small" } },
+        .{ .put = .{ .key = invalid, .value = "" } },
+    }, null));
+    try std.testing.expectError(error.ValueTooLarge, writeUnqueued(&db, &.{
+        .{ .put = .{ .key = "bad-value", .value = invalid } },
+    }, null));
+    try std.testing.expectEqual(next, db.next_seq.load(.monotonic));
+    try std.testing.expectEqual(size, db.vlog.writer.size);
+    try std.testing.expectEqual(@as(u64, 0), db.wal.end);
+    try std.testing.expect(db.background_error == null);
 }

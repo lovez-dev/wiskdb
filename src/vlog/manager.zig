@@ -76,7 +76,7 @@ pub const Manager = struct {
         return p;
     }
 
-    /// Persist the active VLog before the WAL records its synced sequence.
+    /// Persist active values before publishing pointer SSTs or pointer WAL watermarks.
     pub fn sync(self: *Manager, io: Io) disk.DirectorySyncError!void {
         try self.writer.sync(io);
     }

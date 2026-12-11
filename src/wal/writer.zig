@@ -60,8 +60,8 @@ pub const Wal = struct {
     }
 
     /// Append a complete batch and its watermark using the normal frame format.
-    /// The caller must sync all referenced VLogs before calling, and must fsync
-    /// the WAL and its directory before acknowledging the watermark.
+    /// The batch must contain full values or reference already synced VLogs.
+    /// The caller must fsync the WAL and its directory before acknowledging.
     pub fn appendWithSynced(
         self: *Wal,
         io: Io,

@@ -565,10 +565,12 @@ pub const Db = struct {
 
     /// Caller holds write_mutex; writer rotation cannot race fsync.
     pub fn syncThrough(self: *Db, seq: u64) !void {
+        // A full-value WAL can already cover seq while its runtime VLog is
+        // dirty. Flush/close must persist pointer targets even in that case.
+        try self.vlog.sync(self.io);
         if (self.durable_seq.load(.acquire) >= seq) {
             return;
         }
-        try self.vlog.sync(self.io);
         try self.wal.appendSynced(self.io, seq);
         try self.wal.sync(self.io);
         try self.wal.syncDirectoryIfDirty(self.wal_dir, self.io);
