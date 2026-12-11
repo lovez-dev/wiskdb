@@ -115,7 +115,7 @@ pub const TableReader = struct {
         count += sst.footer_len;
         const footer = try sst.decodeFooter(&fraw, file_size);
 
-        const rb = try readBlockBytes(allocator, file, io, &count, footer.index);
+        const rb = try readBlockBytes(allocator, file, io, file_size, &count, footer.index);
         defer allocator.free(rb.alloc);
         const index_block = try bi.BlockReader.init(rb.data);
 
@@ -126,6 +126,8 @@ pub const TableReader = struct {
         var key_bytes: usize = 0;
         if (try iter.first()) {
             while (true) {
+                const handle = try sst.decodeHandle(iter.value);
+                _ = try sst.validateHandle(handle, file_size);
                 idx_count += 1;
                 key_bytes = try std.math.add(usize, key_bytes, iter.key.len);
                 if (!(try iter.advance())) {
@@ -153,7 +155,7 @@ pub const TableReader = struct {
             }
         }
 
-        const mrb = try readBlockBytes(allocator, file, io, &count, footer.metaindex);
+        const mrb = try readBlockBytes(allocator, file, io, file_size, &count, footer.metaindex);
         defer allocator.free(mrb.alloc);
         const meta_block = try bi.BlockReader.init(mrb.data);
         var meta_iter = bi.BlockIter.init(allocator);
@@ -162,9 +164,10 @@ pub const TableReader = struct {
         var bloom_handle: ?sst.BlockHandle = null;
         if (try meta_iter.first()) {
             while (true) {
+                const handle = try sst.decodeHandle(meta_iter.value);
+                _ = try sst.validateHandle(handle, file_size);
                 if (std.mem.eql(u8, meta_iter.key, sst.metaindex_bloom_key)) {
-                    bloom_handle = try sst.decodeHandle(meta_iter.value);
-                    break;
+                    bloom_handle = handle;
                 }
                 if (!(try meta_iter.advance())) {
                     break;
@@ -179,7 +182,7 @@ pub const TableReader = struct {
             }
         }
         if (bloom_handle) |h| {
-            fh = try loadFilterHeader(allocator, io, file, h, &count);
+            fh = try loadFilterHeader(allocator, io, file, file_size, h, &count);
             if (fh) |f| {
                 if (f.header.num_filters !=
                     idx_count)
@@ -219,13 +222,15 @@ pub const TableReader = struct {
         allocator: std.mem.Allocator,
         io: Io,
         file: disk.File,
+        file_size: u64,
         handle: sst.BlockHandle,
         count: *u64,
     ) error{ SSTableCorrupted, OutOfMemory }!?FilterLoad {
-        const block = readBlockBytes(allocator, file, io, count, handle) catch |err| switch (err) {
-            error.OutOfMemory => return error.OutOfMemory,
-            else => return error.SSTableCorrupted,
-        };
+        const block = readBlockBytes(allocator, file, io, file_size, count, handle) catch |err|
+            switch (err) {
+                error.OutOfMemory => return error.OutOfMemory,
+                else => return error.SSTableCorrupted,
+            };
         defer allocator.free(block.alloc);
         if (block.data.len < bloom.header_base) {
             return error.SSTableCorrupted;
@@ -252,16 +257,18 @@ pub const TableReader = struct {
         };
     }
 
-    /// Read one block (data + trailer); returns the full allocation — use
-    /// `buf[0..handle.size]`, free the whole.
+    /// Read and verify a complete block within the known file data region.
+    /// The caller owns `alloc`; `data` excludes the trailer and may be inflated.
     fn readBlockBytes(
         allocator: std.mem.Allocator,
         file: disk.File,
         io: Io,
+        file_size: u64,
         count: *u64,
         handle: sst.BlockHandle,
     ) !BlockBytes {
-        const buf = try allocator.alloc(u8, handle.size + sst.trailer_len);
+        const full_size = try sst.validateHandle(handle, file_size);
+        const buf = try allocator.alloc(u8, full_size);
         errdefer allocator.free(buf);
         disk.preadAll(file, io, buf, handle.offset) catch |e| switch (e) {
             error.UnexpectedEof => return error.BlockCorrupted,
@@ -416,15 +423,22 @@ pub const TableReader = struct {
             }
             const a = bloom.offsetAt(self.filter_header.offsets, block_i);
             const b = bloom.offsetAt(self.filter_header.offsets, block_i + 1);
-            if (b > a) {
-                const extent = try self.allocator.alloc(u8, b - a);
+            if (b > a) filter_extent: {
+                const extent_offset = std.math.add(u64, self.filter_offset, a) catch
+                    break :filter_extent;
+                const extent_size = sst.validateDataRange(
+                    extent_offset,
+                    b - a,
+                    self.file_size,
+                ) catch break :filter_extent;
+                const extent = try self.allocator.alloc(u8, extent_size);
                 defer self.allocator.free(extent);
                 const extent_ok = read: {
                     disk.preadAll(
                         self.file,
                         self.io,
                         extent,
-                        self.filter_offset + a,
+                        extent_offset,
                     ) catch break :read false;
                     break :read true;
                 };
@@ -444,14 +458,21 @@ pub const TableReader = struct {
                         return null; // negative: no block read
                     }
                 }
-                // short/failed extent fails open — fall through to the block
+                // Invalid, short or failed extents fail open to the data block.
             }
             // empty partition fails open too
         }
 
         const block_bytes: []const u8 =
             if (cached) |h| h.bytes() else if (self.block_cache) |cache| blk: {
-                rb = try readBlockBytes(self.allocator, self.file, self.io, &count, handle);
+                rb = try readBlockBytes(
+                    self.allocator,
+                    self.file,
+                    self.io,
+                    self.file_size,
+                    &count,
+                    handle,
+                );
                 _ = self.data_block_reads.fetchAdd(1, .monotonic);
                 if (!cache.canStore(.{
                     .file_id = self.block_file_id,
@@ -473,7 +494,14 @@ pub const TableReader = struct {
                 });
                 break :blk cached.?.bytes();
             } else blk: {
-                rb = try readBlockBytes(self.allocator, self.file, self.io, &count, handle);
+                rb = try readBlockBytes(
+                    self.allocator,
+                    self.file,
+                    self.io,
+                    self.file_size,
+                    &count,
+                    handle,
+                );
                 _ = self.data_block_reads.fetchAdd(1, .monotonic);
                 break :blk rb.?.data;
             };
@@ -654,6 +682,7 @@ pub const TableReader = struct {
                         self.table.allocator,
                         self.table.file,
                         self.table.io,
+                        self.table.file_size,
                         &bytes_read,
                         handle,
                     );
@@ -754,6 +783,152 @@ fn writeTestTable(
     const f = try dir.createFile(io.backend, name, .{ .truncate = true });
     defer f.close(io.backend);
     try disk.pwriteAll(f, io, img, 0);
+}
+
+/// Replace a child handle and re-encode its containing block with a valid CRC.
+/// The original blocks stay in the data region; only the footer selects the replacement.
+fn imageWithInvalidChild(
+    allocator: std.mem.Allocator,
+    image: []const u8,
+    child: enum { index, bloom, props },
+    handle: sst.BlockHandle,
+) ![]u8 {
+    const BlockBuilder = @import("block_builder.zig").BlockBuilder;
+    var footer = try sst.decodeFooter(image[image.len - sst.footer_len ..], image.len);
+    const parent = if (child == .index) footer.index else footer.metaindex;
+    const block = image[parent.offset .. parent.offset + parent.size];
+    var iter = bi.BlockIter.init(allocator);
+    defer iter.deinit();
+    iter.resetTo(try bi.BlockReader.init(block));
+    var builder = try BlockBuilder.init(allocator);
+    defer builder.deinit();
+    var encoded: [20]u8 = undefined;
+    const encoded_len = try sst.encodeHandle(handle, &encoded);
+    var replaced = false;
+    if (try iter.first()) {
+        while (true) {
+            const replace = switch (child) {
+                .index => true,
+                .bloom => std.mem.eql(u8, iter.key, sst.metaindex_bloom_key),
+                .props => std.mem.eql(u8, iter.key, sst.metaindex_props_key),
+            };
+            try builder.add(iter.key, if (replace) encoded[0..encoded_len] else iter.value);
+            replaced = replaced or replace;
+            if (!(try iter.advance())) {
+                break;
+            }
+        }
+    }
+    try std.testing.expect(replaced);
+    try builder.finish();
+
+    const offset = image.len - sst.footer_len;
+    const size = builder.data.items.len;
+    const result = try allocator.alloc(u8, offset + size + sst.trailer_len + sst.footer_len);
+    errdefer allocator.free(result);
+    @memcpy(result[0..offset], image[0..offset]);
+    @memcpy(result[offset..][0..size], builder.data.items);
+    sst.writeTrailer(
+        result[offset + size ..][0..sst.trailer_len],
+        builder.data.items,
+        sst.block_type_none,
+    );
+    const replacement = sst.BlockHandle{ .offset = offset, .size = size };
+    if (child == .index) {
+        footer.index = replacement;
+    } else {
+        footer.metaindex = replacement;
+    }
+    sst.encodeFooter(result[result.len - sst.footer_len ..][0..sst.footer_len], footer);
+    return result;
+}
+
+test "table reader: checksum-valid invalid index and metaindex children fail during open" {
+    const allocator = std.testing.allocator;
+    const io = Io{ .backend = std.testing.io };
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const image = try buildFixtureImage(allocator, 50, .{ .block_size = 256 });
+    defer allocator.free(image);
+    const invalid = [_]sst.BlockHandle{
+        .{ .offset = 0, .size = std.math.maxInt(u64) },
+        .{ .offset = 0, .size = std.math.maxInt(u64) - 4 },
+        .{ .offset = std.math.maxInt(u64), .size = 0 },
+        .{ .offset = std.math.maxInt(u64) - 10, .size = 20 },
+        .{ .offset = 0, .size = @as(u64, 1) << 40 },
+        .{ .offset = image.len * 4, .size = 0 },
+    };
+    for (invalid) |handle| {
+        inline for (.{ .index, .bloom, .props }) |child| {
+            const corrupt = try imageWithInvalidChild(allocator, image, child, handle);
+            defer allocator.free(corrupt);
+            const file = try tmp.dir.createFile(io.backend, "invalid-child.sst", .{});
+            defer file.close(io.backend);
+            try disk.pwriteAll(file, io, corrupt, 0);
+
+            // Bound all open allocations. An attempted oversized child allocation
+            // would return OutOfMemory instead of the required corruption error.
+            var storage: [64 * 1024]u8 = undefined;
+            var bounded = std.heap.FixedBufferAllocator.init(&storage);
+            var tracking = std.testing.FailingAllocator.init(bounded.allocator(), .{});
+            var faults: disk.TestFaults = .{};
+            faults.read.arm(null, std.math.maxInt(usize));
+            try std.testing.expectError(error.SSTableCorrupted, TableReader.open(
+                tracking.allocator(),
+                .{ .backend = std.testing.io, .test_faults = &faults },
+                tmp.dir,
+                "invalid-child.sst",
+            ));
+            try std.testing.expectEqual(
+                @as(usize, if (child == .index) 2 else 3),
+                faults.read.callCount(),
+            );
+            try std.testing.expectEqual(tracking.allocated_bytes, tracking.freed_bytes);
+        }
+    }
+}
+
+test "table reader: block and filter reads reject invalid handles before any allocation or I/O" {
+    const io = Io{ .backend = std.testing.io };
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const file = try tmp.dir.createFile(io.backend, "bounded.sst", .{ .read = true });
+    defer file.close(io.backend);
+    const file_size = 100;
+    try file.setLength(io.backend, file_size);
+    const invalid = [_]sst.BlockHandle{
+        .{ .offset = 0, .size = std.math.maxInt(u64) },
+        .{ .offset = std.math.maxInt(u64) - 10, .size = 20 },
+        .{ .offset = file_size + 1, .size = 0 },
+        .{ .offset = file_size - sst.footer_len - 1, .size = 1 },
+        .{ .offset = 0, .size = @as(u64, 1) << 40 },
+    };
+    var failing = std.testing.FailingAllocator.init(std.testing.allocator, .{ .fail_index = 0 });
+    var faults: disk.TestFaults = .{};
+    faults.read.arm(file.handle, 0);
+    const guarded_io = Io{ .backend = std.testing.io, .test_faults = &faults };
+    var count: u64 = 0;
+    for (invalid) |handle| {
+        try std.testing.expectError(error.SSTableCorrupted, TableReader.readBlockBytes(
+            failing.allocator(),
+            file,
+            guarded_io,
+            file_size,
+            &count,
+            handle,
+        ));
+        try std.testing.expectError(error.SSTableCorrupted, TableReader.loadFilterHeader(
+            failing.allocator(),
+            guarded_io,
+            file,
+            file_size,
+            handle,
+            &count,
+        ));
+    }
+    try std.testing.expect(!failing.has_induced_failure);
+    try std.testing.expectEqual(@as(usize, 0), faults.read.callCount());
+    try std.testing.expectEqual(@as(u64, 0), count);
 }
 
 test "table reader: raw deflate validates legacy streams and exact output lengths" {
@@ -1240,14 +1415,27 @@ test "table reader: cached blocks skip Bloom I/O and still verify exact keys and
     try std.testing.expectEqual(bytes_before, tr.bytes_read.load(.monotonic));
     try std.testing.expectEqual(@as(u64, 1), tr.bloom_partition_reads.load(.monotonic));
     try std.testing.expectEqual(@as(u64, 3), tr.data_cache_hits.load(.monotonic));
-    // A failed Bloom partition read must still fall through to the data block.
-    cache.invalidateFile(7);
-    tr.filter_offset = tr.file_size + 1024;
+    // Invalid Bloom extents must fall through without allocation or I/O.
+    // Include an offset whose addition to the partition start would overflow.
+    var faults: disk.TestFaults = .{};
+    tr.io.test_faults = &faults;
     const valid_len = try internal_key.encode("key0001", 2, .put, &target);
-    const fallback = (try tr.get(target[0..valid_len])).?;
-    defer alloc.free(fallback);
-    try std.testing.expectEqual(@as(usize, 21), fallback.len);
-    try std.testing.expectEqual(@as(u64, 2), tr.data_block_reads.load(.monotonic));
+    const invalid_offsets = [_]u64{
+        tr.file_size + 1024,
+        std.math.maxInt(u64),
+        tr.file_size - sst.footer_len,
+    };
+    for (invalid_offsets, 0..) |offset, i| {
+        cache.invalidateFile(7);
+        tr.filter_offset = offset;
+        faults.read.arm(tr.file.handle, std.math.maxInt(usize));
+        const fallback = (try tr.get(target[0..valid_len])).?;
+        defer alloc.free(fallback);
+        try std.testing.expectEqual(@as(usize, 21), fallback.len);
+        try std.testing.expectEqual(@as(usize, 1), faults.read.callCount());
+        try std.testing.expectEqual(@as(u64, 2 + i), tr.data_block_reads.load(.monotonic));
+        try std.testing.expectEqual(@as(u64, 1), tr.bloom_partition_reads.load(.monotonic));
+    }
 }
 
 test "table reader: oversized blocks bypass point and iterator caches without evicting hot blocks" {

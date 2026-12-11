@@ -83,9 +83,7 @@ pub fn encodeFooter(out: *[footer_len]u8, footer: Footer) void {
 }
 
 /// Every field defect and every out-of-bounds handle is `SSTableCorrupted`.
-/// The bounds pass runs with the field checks so a tampered metaindex cannot
-/// steer a read at an arbitrary offset: each handle must end at least
-/// `trailer_len` bytes before the footer itself.
+/// Top-level handles follow the same data-region bounds as nested handles.
 pub fn decodeFooter(raw: []const u8, file_size: u64) error{SSTableCorrupted}!Footer {
     if (raw.len < footer_len) {
         return error.SSTableCorrupted;
@@ -111,8 +109,6 @@ pub fn decodeFooter(raw: []const u8, file_size: u64) error{SSTableCorrupted}!Foo
         return error.SSTableCorrupted;
     }
 
-    const limit = file_size - footer_len;
-
     const index = BlockHandle{
         .offset = coding.getU64(raw[8..16]),
         .size = coding.getU64(raw[16..24]),
@@ -122,21 +118,81 @@ pub fn decodeFooter(raw: []const u8, file_size: u64) error{SSTableCorrupted}!Foo
         .size = coding.getU64(raw[32..40]),
     };
 
-    if (!withinBounds(index, limit)) {
-        return error.SSTableCorrupted;
-    }
-    if (!withinBounds(metaindex, limit)) {
-        return error.SSTableCorrupted;
-    }
+    _ = try validateHandle(index, file_size);
+    _ = try validateHandle(metaindex, file_size);
     return .{ .index = index, .metaindex = metaindex };
 }
 
-fn withinBounds(h: BlockHandle, limit: u64) bool {
-    const end = std.math.add(u64, h.offset, h.size) catch return false;
+/// Validate a byte range against the file's data region, excluding its footer.
+/// Returns a representable allocation length; no file-controlled addition wraps.
+pub fn validateDataRange(
+    offset: u64,
+    size: u64,
+    file_size: u64,
+) error{SSTableCorrupted}!usize {
+    const limit = std.math.sub(u64, file_size, footer_len) catch
+        return error.SSTableCorrupted;
+    const end = std.math.add(u64, offset, size) catch return error.SSTableCorrupted;
     if (end > limit) {
-        return false;
+        return error.SSTableCorrupted;
     }
-    return end <= limit - trailer_len; // limit >= trailer_len, checked above
+    return std.math.cast(usize, size) orelse error.SSTableCorrupted;
+}
+
+/// Validate a complete stored block before allocating or reading its bytes.
+/// The returned allocation length includes the trailer, unlike `handle.size`.
+pub fn validateHandle(handle: BlockHandle, file_size: u64) error{SSTableCorrupted}!usize {
+    const size = std.math.add(u64, handle.size, trailer_len) catch
+        return error.SSTableCorrupted;
+    return validateDataRange(handle.offset, size, file_size);
+}
+
+test "block handle bounds include trailers and exclude the footer without size caps" {
+    const file_size = 1000;
+    const limit = file_size - footer_len;
+    try std.testing.expectEqual(@as(usize, 15), try validateHandle(.{
+        .offset = limit - 15,
+        .size = 10,
+    }, file_size));
+    try std.testing.expectEqual(@as(usize, trailer_len), try validateHandle(.{
+        .offset = limit - trailer_len,
+        .size = 0,
+    }, file_size));
+
+    const invalid = [_]BlockHandle{
+        .{ .offset = 0, .size = std.math.maxInt(u64) },
+        .{ .offset = 0, .size = std.math.maxInt(u64) - trailer_len + 1 },
+        .{ .offset = std.math.maxInt(u64), .size = 0 },
+        .{ .offset = std.math.maxInt(u64) - 10, .size = 20 },
+        .{ .offset = file_size + 1, .size = 0 },
+        .{ .offset = limit, .size = 0 },
+        .{ .offset = limit - 10, .size = 10 },
+        .{ .offset = 0, .size = file_size },
+    };
+    for (invalid) |handle| {
+        try std.testing.expectError(error.SSTableCorrupted, validateHandle(handle, file_size));
+
+        var raw: [footer_len]u8 = undefined;
+        encodeFooter(&raw, .{
+            .index = handle,
+            .metaindex = .{ .offset = 0, .size = 0 },
+        });
+        try std.testing.expectError(error.SSTableCorrupted, decodeFooter(&raw, file_size));
+    }
+    try std.testing.expectError(
+        error.SSTableCorrupted,
+        validateHandle(.{ .offset = 0, .size = 0 }, footer_len - 1),
+    );
+
+    // A valid stored block is bounded by the file and address space, not a policy cap.
+    const large_size = @as(u64, 1) << 30;
+    try std.testing.expectEqual(
+        @as(usize, large_size + trailer_len),
+        try validateHandle(
+            .{ .offset = 0, .size = large_size },
+            large_size + trailer_len + footer_len,
+        ),
+    );
 }
 
 test "block trailer round-trip and payload bit flip" {

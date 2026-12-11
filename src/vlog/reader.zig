@@ -42,6 +42,47 @@ pub const Reader = struct {
         });
     }
 
+    /// Validate an index pointer before allocating its key/value buffers. This
+    /// reads only the fixed header; readAt still verifies the payload CRC.
+    /// Lengths must match exactly, unlike readAt's spare-capacity buffers.
+    pub fn validateReadAt(
+        self: *Reader,
+        offset: u64,
+        key_len: usize,
+        value_len: usize,
+    ) (error{ VLogCorrupted, UnsupportedFormatVersion } ||
+        Io.file.ReadPositionalError || disk.File.LengthError)!void {
+        if (offset % entry.entry_align != 0 or offset > std.math.maxInt(u32) or
+            key_len > std.math.maxInt(u32) or value_len > std.math.maxInt(u32))
+        {
+            return error.VLogCorrupted;
+        }
+
+        var hdr: [entry.header_len]u8 = undefined;
+        disk.preadAll(self.file, self.io, &hdr, offset) catch |err| switch (err) {
+            error.UnexpectedEof => return error.VLogCorrupted,
+            else => |other| return other,
+        };
+        const h = try entry.decodeHeader(&hdr);
+        if (h.key_len != key_len or h.val_len != value_len) {
+            return error.VLogCorrupted;
+        }
+
+        const payload_len = std.math.add(u64, key_len, value_len) catch
+            return error.VLogCorrupted;
+        const record_len = std.math.add(u64, payload_len, entry.header_len + entry.crc_len) catch
+            return error.VLogCorrupted;
+        const record_end = std.math.add(u64, offset, record_len) catch
+            return error.VLogCorrupted;
+        // Only the pointer offset is u32; a complete record and its file may
+        // extend beyond u32. Validate their extent using checked u64 arithmetic.
+        // Readers have never required trailing alignment padding, but the key,
+        // value and footer CRC must all exist even when the header agrees.
+        if (record_end > try self.file.length(self.io.backend)) {
+            return error.VLogCorrupted;
+        }
+    }
+
     /// `key`/`value` borrow the caller's buffers; inconsistent stored lengths
     /// are rejected before slicing, including in builds without assertions.
     pub fn readAt(
@@ -760,5 +801,236 @@ test "reader: positional vectors retain layout across short reads, empty slices,
         source.fail_at = 2;
         buffers = .{ &empty, &first, &empty, &last, &empty };
         try std.testing.expectError(error.InputOutput, reader.readVectors(&buffers, 2));
+    }
+}
+
+test "reader preflight: exact lengths, aligned pointers, and complete unpadded records" {
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const io = Io{ .backend = std.testing.io };
+    var w = try @import("writer.zig").Writer.create(tmp.dir, io, 51, 1 << 20);
+    defer w.close(io);
+    const p = try w.append(io, 7, 0, "key", "val", null);
+    const holder = try Reader.open(std.testing.allocator, tmp.dir, io, p.file_id);
+    defer holder.release();
+
+    try holder.data.validateReadAt(p.offset, 3, 3);
+    for ([_][2]usize{
+        .{ 2, 3 },
+        .{ 4, 3 },
+        .{ 3, 2 },
+        .{ 3, 4 },
+        .{ 3, std.math.maxInt(u32) },
+    }) |lengths| {
+        try std.testing.expectError(
+            error.VLogCorrupted,
+            holder.data.validateReadAt(p.offset, lengths[0], lengths[1]),
+        );
+    }
+    for ([_]u64{
+        1,
+        w.size,
+        @as(u64, std.math.maxInt(u32)) + 1,
+        std.math.maxInt(u64) - 7,
+    }) |offset| {
+        try std.testing.expectError(error.VLogCorrupted, holder.data.validateReadAt(offset, 3, 3));
+    }
+    try std.testing.expectError(
+        error.VLogCorrupted,
+        holder.data.validateReadAt(0, std.math.maxInt(usize), std.math.maxInt(usize)),
+    );
+
+    const record_len = entry.header_len + 3 + 3 + entry.crc_len;
+    try std.testing.expect(record_len < w.size);
+    try w.file.setLength(io.backend, record_len);
+    try holder.data.validateReadAt(0, 3, 3);
+    var key: [3]u8 = undefined;
+    var value: [3]u8 = undefined;
+    try std.testing.expectEqualStrings("val", (try holder.data.readAt(0, &key, &value)).value);
+
+    for ([_]u64{
+        record_len - 1,
+        entry.header_len + 3,
+        entry.header_len,
+        entry.header_len - 1,
+        0,
+    }) |len| {
+        try w.file.setLength(io.backend, len);
+        try std.testing.expectError(error.VLogCorrupted, holder.data.validateReadAt(0, 3, 3));
+    }
+}
+
+test "reader preflight: matching forged huge lengths still require the full record" {
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const io = Io{ .backend = std.testing.io };
+    const file = try tmp.dir.createFile(io.backend, "000052.vlog", .{ .read = true });
+    defer file.close(io.backend);
+    var hdr: [entry.header_len]u8 = undefined;
+    entry.encodeHeader(&hdr, 1, 0, 3, std.math.maxInt(u32));
+    try disk.pwriteAll(file, io, &hdr, 0);
+    const holder = try Reader.open(std.testing.allocator, tmp.dir, io, 52);
+    defer holder.release();
+
+    try std.testing.expectError(
+        error.VLogCorrupted,
+        holder.data.validateReadAt(0, 3, std.math.maxInt(u32)),
+    );
+}
+
+test "reader preflight: header integrity, format version, and injected read errors" {
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var faults: disk.TestFaults = .{};
+    const io = Io{ .backend = std.testing.io, .test_faults = &faults };
+    var w = try @import("writer.zig").Writer.create(tmp.dir, io, 53, 1 << 20);
+    defer w.close(io);
+    _ = try w.append(io, 1, 0, "key", "value", null);
+    const holder = try Reader.open(std.testing.allocator, tmp.dir, io, 53);
+    defer holder.release();
+
+    faults.read.arm(holder.data.file.handle, 0);
+    defer faults.read.disarm();
+    try std.testing.expectError(error.InputOutput, holder.data.validateReadAt(0, 3, 5));
+    try holder.data.validateReadAt(0, 3, 5);
+    try std.testing.expectEqual(@as(usize, 2), faults.read.callCount());
+
+    var hdr: [entry.header_len]u8 = undefined;
+    entry.encodeHeader(&hdr, 1, 0, 3, 5);
+    hdr[4] = 2;
+    try disk.pwriteAll(w.file, io, &hdr, 0);
+    try std.testing.expectError(error.VLogCorrupted, holder.data.validateReadAt(0, 3, 5));
+    std.mem.writeInt(u32, hdr[32..36], crc.crc32(hdr[0..32]), .little);
+    try disk.pwriteAll(w.file, io, &hdr, 0);
+    try std.testing.expectError(
+        error.UnsupportedFormatVersion,
+        holder.data.validateReadAt(0, 3, 5),
+    );
+
+    entry.encodeHeader(&hdr, 1, 0, 3, 5);
+    try disk.pwriteAll(w.file, io, &hdr, 0);
+    try disk.pwriteAll(w.file, io, "!", entry.header_len + 3);
+    try holder.data.validateReadAt(0, 3, 5);
+    var key: [3]u8 = undefined;
+    var value: [5]u8 = undefined;
+    try std.testing.expectError(error.VLogCorrupted, holder.data.readAt(0, &key, &value));
+}
+
+test "reader preflight: large records preserve streaming and cache read behavior" {
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const a = std.testing.allocator;
+    const io = Io{ .backend = std.testing.io };
+    var w = try @import("writer.zig").Writer.create(tmp.dir, io, 54, 1024);
+    defer w.close(io);
+    const value = try a.alloc(u8, 65537);
+    defer a.free(value);
+    @memset(value, 'v');
+    const p = try w.append(io, 9, 0, "key", value, null);
+    const holder = try Reader.open(a, tmp.dir, io, p.file_id);
+    defer holder.release();
+    var cache = BlockCache.init(a, io, 128 * 1024);
+    defer cache.deinit();
+    const out = try a.alloc(u8, value.len);
+    defer a.free(out);
+    var key: [3]u8 = undefined;
+
+    try holder.data.validateReadAt(p.offset, key.len, value.len);
+    const streamed = try holder.data.readAt(p.offset, &key, out);
+    try std.testing.expectEqualSlices(u8, value, streamed.value);
+    _ = try holder.data.readAtCachedLimit(p.offset, &key, out, &cache, 128 * 1024);
+    try holder.data.validateReadAt(p.offset, key.len, value.len);
+    @memset(out, 0);
+    const cached = try holder.data.readAtCachedLimit(p.offset, &key, out, &cache, 128 * 1024);
+    try std.testing.expectEqualSlices(u8, value, cached.value);
+    try std.testing.expectEqual(@as(u64, 1), cache.stats().hits);
+}
+
+test "reader preflight: complete records may extend beyond u32 without allocation" {
+    // Model large file extents without allocating or writing multi-GiB payloads.
+    const Source = struct {
+        header: [entry.header_len]u8 = undefined,
+        offset: u64,
+        size: u64,
+        read_bytes: usize = 0,
+        fail_length: bool = false,
+
+        fn read(
+            context: ?*anyopaque,
+            _: disk.File,
+            buffers: []const []u8,
+            offset: u64,
+        ) Io.file.ReadPositionalError!usize {
+            const self: *@This() = @ptrCast(@alignCast(context.?));
+            if (offset != self.offset) return error.InputOutput;
+            var copied: usize = 0;
+            for (buffers) |buffer| {
+                if (buffer.len > self.header.len - copied) return error.InputOutput;
+                @memcpy(buffer, self.header[copied..][0..buffer.len]);
+                copied += buffer.len;
+            }
+            self.read_bytes += copied;
+            return copied;
+        }
+
+        fn length(context: ?*anyopaque, _: disk.File) disk.File.LengthError!u64 {
+            const self: *@This() = @ptrCast(@alignCast(context.?));
+            if (self.fail_length) return error.Unexpected;
+            return self.size;
+        }
+    };
+
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const file = try tmp.dir.createFile(std.testing.io, "large-layout", .{});
+    defer file.close(std.testing.io);
+    var vtable = std.testing.io.vtable.*;
+    vtable.fileReadPositional = Source.read;
+    vtable.fileLength = Source.length;
+    const max_u32 = std.math.maxInt(u32);
+    const Case = struct { offset: u64, key_len: u32, value_len: u32, valid: bool };
+    for ([_]Case{
+        .{ .offset = 0, .key_len = 1, .value_len = max_u32, .valid = true },
+        .{ .offset = 0, .key_len = max_u32, .value_len = max_u32, .valid = true },
+        .{ .offset = 8, .key_len = 1, .value_len = max_u32, .valid = true },
+        .{ .offset = max_u32 - 55, .key_len = 1, .value_len = 1, .valid = true },
+        .{ .offset = max_u32 - 47, .key_len = 1, .value_len = 1, .valid = true },
+        .{ .offset = max_u32 - 7, .key_len = 1, .value_len = max_u32, .valid = true },
+        .{ .offset = 0, .key_len = 1, .value_len = max_u32, .valid = false },
+        .{ .offset = 8, .key_len = 1, .value_len = max_u32, .valid = false },
+    }) |case| {
+        var source = Source{
+            .offset = case.offset,
+            .size = case.offset + entry.header_len + case.key_len + case.value_len + entry.crc_len,
+        };
+        if (!case.valid) {
+            source.size -= 1;
+        }
+        entry.encodeHeader(&source.header, 1, 0, case.key_len, case.value_len);
+        var r = Reader{
+            .allocator = std.testing.failing_allocator,
+            .io = .{ .backend = .{ .userdata = &source, .vtable = &vtable } },
+            .file = file,
+            .file_id = 0,
+        };
+        if (case.valid) {
+            try r.validateReadAt(case.offset, case.key_len, case.value_len);
+            source.fail_length = true;
+            try std.testing.expectError(error.Unexpected, r.validateReadAt(
+                case.offset,
+                case.key_len,
+                case.value_len,
+            ));
+        } else {
+            try std.testing.expectError(error.VLogCorrupted, r.validateReadAt(
+                case.offset,
+                case.key_len,
+                case.value_len,
+            ));
+        }
+        try std.testing.expectEqual(
+            @as(usize, entry.header_len) * @as(usize, if (case.valid) 2 else 1),
+            source.read_bytes,
+        );
     }
 }

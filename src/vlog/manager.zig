@@ -81,6 +81,31 @@ pub const Manager = struct {
         try self.writer.sync(io);
     }
 
+    /// Preflight a referenced record before allocating its output buffers.
+    /// Keep the usual retirement gate and pin for the entire header/length read.
+    pub fn validateReadAt(
+        self: *Manager,
+        io: Io,
+        file_id: u64,
+        offset: u64,
+        key_len: usize,
+        value_len: usize,
+    ) (error{
+        FileClosing,
+        VLogCorrupted,
+        UnsupportedFormatVersion,
+    } || Io.file.ReadPositionalError || disk.File.LengthError ||
+        disk.File.OpenError || std.fmt.BufPrintError || std.mem.Allocator.Error)!void {
+        const holder = self.acquireReader(file_id) catch |err| switch (err) {
+            // A visible index pointer to an absent VLog is damaged storage.
+            error.FileNotFound => return error.VLogCorrupted,
+            else => return err,
+        };
+        defer holder.release();
+        _ = io;
+        try holder.data.validateReadAt(offset, key_len, value_len);
+    }
+
     /// All reads pin a separate read-only handle, independent of writer rotation.
     pub fn readAt(
         self: *Manager,
@@ -412,4 +437,70 @@ test "manager cache: retirement gates hits without cache-owned reader pins" {
     ));
     // Cached copies outlive reader retirement without keeping the file busy.
     try std.testing.expect(cache.stats().bytes > 0);
+}
+
+test "manager preflight: reader pins release on success, corruption, and read failures" {
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var faults: disk.TestFaults = .{};
+    const io = Io{ .backend = std.testing.io, .test_faults = &faults };
+    var m = try Manager.open(std.testing.allocator, tmp.dir, io, 1, min_file_size);
+    defer m.close(io);
+    const p = try m.append(io, 1, 0, "key", "value", null);
+
+    try std.testing.expect(!m.hasReader(p.file_id));
+    try m.validateReadAt(io, p.file_id, p.offset, 3, 5);
+    try std.testing.expect(m.hasReader(p.file_id));
+    m.evictReader(p.file_id);
+    try std.testing.expect(!m.hasReader(p.file_id));
+
+    try std.testing.expectError(
+        error.VLogCorrupted,
+        m.validateReadAt(io, p.file_id, p.offset, 3, 4),
+    );
+    m.evictReader(p.file_id);
+    try std.testing.expect(!m.hasReader(p.file_id));
+
+    faults.read.arm(null, 0);
+    defer faults.read.disarm();
+    try std.testing.expectError(
+        error.InputOutput,
+        m.validateReadAt(io, p.file_id, p.offset, 3, 5),
+    );
+    try m.retire(p.file_id);
+    try std.testing.expect(!m.hasReader(p.file_id));
+    try std.testing.expectError(
+        error.FileClosing,
+        m.validateReadAt(io, p.file_id, p.offset, 3, 5),
+    );
+}
+
+test "manager preflight: missing referenced files are corruption and retirement still gates reads" {
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const io = Io{ .backend = std.testing.io };
+    var m = try Manager.open(std.testing.allocator, tmp.dir, io, 1, min_file_size);
+    defer m.close(io);
+
+    try std.testing.expectError(error.VLogCorrupted, m.validateReadAt(io, 99, 0, 3, 5));
+    try std.testing.expect(!m.hasReader(99));
+    // Failed open leaves no poisoned cache entry: creating the file permits retry.
+    var w = try writer.Writer.create(tmp.dir, io, 99, min_file_size);
+    defer w.close(io);
+    _ = try w.append(io, 1, 0, "key", "value", null);
+    try m.validateReadAt(io, 99, 0, 3, 5);
+
+    {
+        const pin = try m.acquireReader(99);
+        defer pin.release();
+        try std.testing.expectError(error.FileBusy, m.retire(99));
+        try std.testing.expectError(error.FileClosing, m.validateReadAt(io, 99, 0, 3, 5));
+        try pin.data.validateReadAt(0, 3, 5);
+    }
+    try m.retire(99);
+    try std.testing.expect(!m.hasReader(99));
+    try std.testing.expectError(error.FileClosing, m.validateReadAt(io, 99, 0, 3, 5));
+
+    try m.markClosing(100);
+    try std.testing.expectError(error.FileClosing, m.validateReadAt(io, 100, 0, 3, 5));
 }

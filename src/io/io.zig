@@ -368,6 +368,31 @@ pub fn syncDirectory(dir: Dir, io: Io) DirectorySyncError!DirectorySync {
     return .synced;
 }
 
+/// Create a path and persist every ancestor directory entry on supported platforms.
+/// Sync existing ancestors too: a prior attempt may have created them before a
+/// barrier failed. Relative paths end at the supplied directory; absolute paths
+/// end at their filesystem root. The database syncs its own contents separately.
+pub fn createDirPathSynced(dir: Dir, io: Io, path: []const u8) !void {
+    try dir.createDirPath(io.backend, path);
+    if (comptime !directory_sync_supported) {
+        return;
+    }
+    try syncPathParents(dir, io, path);
+}
+
+fn syncPathParents(dir: Dir, io: Io, path: []const u8) !void {
+    var parent_path = std.fs.path.dirname(path);
+    while (parent_path) |parent| {
+        const ancestor = try dir.openDir(io.backend, parent, .{});
+        defer ancestor.close(io.backend);
+        _ = try syncDirectory(ancestor, io);
+        parent_path = std.fs.path.dirname(parent);
+    }
+    if (!std.fs.path.isAbsolute(path)) {
+        _ = try syncDirectory(dir, io);
+    }
+}
+
 pub fn rename(
     from: Dir,
     from_path: []const u8,
@@ -702,4 +727,45 @@ test "deadline: unavailable backend clock returns TimerUnsupported" {
         io,
         .{ .raw = .{ .nanoseconds = std.time.ns_per_s } },
     ));
+}
+
+test "path creation: parent barriers cover nested paths and retry failed barriers" {
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const path = "first/second/database";
+    try tmp.dir.createDirPath(std.testing.io, path);
+    var faults: TestFaults = .{};
+    const io = Io{ .backend = std.testing.io, .test_faults = &faults };
+
+    // These barriers persist database in second, second in first, and first
+    // in tmp. Fault selection works on every platform even when directory
+    // synchronization itself is unsupported by the native backend.
+    for (0..3) |fail_at| {
+        faults.directory_sync.arm(null, fail_at);
+        try std.testing.expectError(error.InputOutput, syncPathParents(tmp.dir, io, path));
+        try std.testing.expectEqual(fail_at + 1, faults.directory_sync.callCount());
+    }
+    faults.directory_sync.arm(null, std.math.maxInt(usize));
+    try syncPathParents(tmp.dir, io, path);
+    try std.testing.expectEqual(@as(usize, 3), faults.directory_sync.callCount());
+
+    // Repeating creation must retry barriers for paths left by a failed call.
+    try createDirPathSynced(tmp.dir, io, path);
+    try tmp.dir.access(std.testing.io, path, .{});
+}
+
+test "path creation: dot components and trailing separators retain parent barriers" {
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var faults: TestFaults = .{};
+    const io = Io{ .backend = std.testing.io, .test_faults = &faults };
+    // Windows resolves dot components before creating intermediate directories.
+    try tmp.dir.createDirPath(std.testing.io, "first");
+    const paths = [_][]const u8{ "database", "first/../database/", "./first/second/" };
+    for (paths) |path| {
+        try tmp.dir.createDirPath(std.testing.io, path);
+        faults.directory_sync.arm(null, std.math.maxInt(usize));
+        try syncPathParents(tmp.dir, io, path);
+        try std.testing.expect(faults.directory_sync.callCount() > 0);
+    }
 }

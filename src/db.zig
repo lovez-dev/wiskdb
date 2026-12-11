@@ -196,15 +196,20 @@ pub const Db = struct {
     }
 
     /// Opens a database by path. The returned Db owns its root directory handle.
+    /// Path creation syncs ancestor entries where directory barriers are supported;
+    /// a failed barrier leaves the path available for a later initialization retry.
     pub fn openPath(
         allocator: std.mem.Allocator,
         io: Io,
         path: []const u8,
         options: OpenOptions,
     ) !Db {
+        if (options.db.require_directory_sync and !disk.directory_sync_supported) {
+            return error.UnsupportedDirectorySync;
+        }
         const cwd = std.Io.Dir.cwd();
         var dir = if (options.create_if_missing) blk: {
-            try cwd.createDirPath(io.backend, path);
+            try disk.createDirPathSynced(cwd, io, path);
             break :blk try cwd.openDir(io.backend, path, .{ .iterate = true });
         } else try cwd.openDir(io.backend, path, .{ .iterate = true });
         errdefer dir.close(io.backend);
@@ -215,6 +220,8 @@ pub const Db = struct {
 
     /// Open or initialize an existing, iterable directory. The caller keeps dir
     /// open until close returns, and remains responsible for closing dir itself.
+    /// The caller must persist a newly created dir's parent entry; openPath handles
+    /// path creation and publication on platforms supporting directory barriers.
     /// Recovery may flush replayed WALs and retire obsolete files before returning.
     pub fn open(
         parent: std.mem.Allocator,
@@ -523,6 +530,10 @@ pub const Db = struct {
         if (file_id == 0) {
             return error.VLogCorrupted;
         }
+
+        // Stored lengths cannot drive allocations until the referenced record
+        // header and file extent have been checked without a payload buffer.
+        try self.vlog.validateReadAt(self.io, file_id, offset, expect_key.len, val_len);
 
         // readAt sizes its buffers from the iv and the search key, and
         // verifies header, payload and entry CRC on the way out.
@@ -953,6 +964,49 @@ test "internal value: owned reads skip expiry bytes and reject malformed referen
     try std.testing.expectError(error.VLogCorrupted, db.valueFromIv(bytes[0..21], "key"));
 }
 
+test "internal value: invalid external lengths are rejected before result allocation" {
+    var tmp = std.testing.tmpDir(.{ .iterate = true });
+    defer tmp.cleanup();
+    const io = Io{ .backend = std.testing.io };
+    var db = try Db.open(std.testing.allocator, io, tmp.dir, .{ .durability = .sync });
+    defer db.deinit();
+    const pointer = try db.vlog.append(io, 1, 0, "key", "value", null);
+    var bytes: [internal_value.header_len]u8 = undefined;
+    var header = internal_value.Header{
+        .value_len = std.math.maxInt(u32),
+        .file_id = pointer.file_id,
+        .offset = pointer.offset,
+        .value_crc = crc.crc32("value"),
+    };
+    _ = try header.encode(&bytes);
+    var failing = std.testing.FailingAllocator.init(std.testing.allocator, .{ .fail_index = 0 });
+    try std.testing.expectError(
+        error.VLogCorrupted,
+        db.valueFromIvAlloc(&bytes, "key", failing.allocator()),
+    );
+    try std.testing.expect(!failing.has_induced_failure);
+
+    header.value_len = "value".len;
+    header.file_id = std.math.maxInt(u64);
+    _ = try header.encode(&bytes);
+    try std.testing.expectError(
+        error.VLogCorrupted,
+        db.valueFromIvAlloc(&bytes, "key", failing.allocator()),
+    );
+    try std.testing.expect(!failing.has_induced_failure);
+
+    header.file_id = pointer.file_id;
+    _ = try header.encode(&bytes);
+    try std.testing.expectError(
+        error.OutOfMemory,
+        db.valueFromIvAlloc(&bytes, "key", failing.allocator()),
+    );
+    try std.testing.expect(failing.has_induced_failure);
+    const value = try db.valueFromIv(&bytes, "key");
+    defer std.testing.allocator.free(value);
+    try std.testing.expectEqualStrings("value", value);
+}
+
 test "db: invalid cache shard counts are rejected before creating files" {
     var tmp = std.testing.tmpDir(.{ .iterate = true });
     defer tmp.cleanup();
@@ -1014,6 +1068,51 @@ test "Open: create_if_missing rejects a file at the database path" {
         path,
         .{ .create_if_missing = true },
     ));
+}
+
+test "Open: parent barrier failures prevent initialization and remain retryable" {
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const path = try testChildPath(tmp.dir, "first/second/database");
+    defer std.testing.allocator.free(path);
+    var faults: disk.TestFaults = .{};
+    const io = Io{ .backend = std.testing.io, .test_faults = &faults };
+    const options: OpenOptions = .{
+        .create_if_missing = true,
+        .db = .{ .durability = .sync, .require_directory_sync = true },
+    };
+    if (!disk.directory_sync_supported) {
+        try std.testing.expectError(
+            error.UnsupportedDirectorySync,
+            Db.openPath(std.testing.allocator, io, path, options),
+        );
+        try std.testing.expectError(
+            error.FileNotFound,
+            tmp.dir.access(std.testing.io, "first", .{}),
+        );
+        return;
+    }
+
+    faults.directory_sync.arm(null, 0);
+    try std.testing.expectError(
+        error.InputOutput,
+        Db.openPath(std.testing.allocator, io, path, options),
+    );
+    try std.testing.expectError(
+        error.FileNotFound,
+        tmp.dir.access(std.testing.io, "first/second/database/CURRENT", .{}),
+    );
+    faults.directory_sync.disarm();
+    var db = try Db.openPath(std.testing.allocator, io, path, options);
+    defer db.deinit();
+    try db.put("survivor", "value");
+    try db.close();
+
+    var reopened = try Db.openPath(std.testing.allocator, io, path, .{});
+    defer reopened.deinit();
+    const value = (try reopened.get("survivor")).?;
+    defer std.testing.allocator.free(value);
+    try std.testing.expectEqualStrings("value", value);
 }
 
 test "db: fresh open lays out the directory and survives a reopen" {
