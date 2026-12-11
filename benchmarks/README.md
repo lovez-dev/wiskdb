@@ -3,10 +3,13 @@
 Build the Zig benchmark and four Rust comparators, then run the same workloads on one host:
 
 ```sh
-zig build bench -Doptimize=safe
+zig build bench -Doptimize=fast
 cargo build --release --locked --manifest-path benchmarks/rust/Cargo.toml
 python3 scripts/benchmark.py
 ```
+
+Timed builds use Zig `fast` and Rust `release` with thin LTO. Correctness CI still tests Zig
+`debug` and `safe`; benchmark validation tests also run in `safe`.
 
 The `Performance` GitHub workflow runs this comparison on `ubuntu-24.04`. Engine versions are
 pinned in [Cargo.toml](rust/Cargo.toml); the dependency lockfile and compiler versions are retained

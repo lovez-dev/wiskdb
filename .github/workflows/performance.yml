@@ -30,18 +30,16 @@ jobs:
           zig version
           rustc --version --verbose
           cargo --version
-      - name: Build checked Zig benchmark
-        run: zig build bench -Doptimize=safe
+      - name: Build optimized Zig benchmark
+        run: zig build bench -Doptimize=fast
       - name: Test Zig benchmark validation
         run: zig build test-bench -Doptimize=safe
-      - name: Resolve comparator dependencies
-        run: cargo generate-lockfile --manifest-path benchmarks/rust/Cargo.toml
+      - name: Check Rust formatting
+        run: cargo fmt --manifest-path benchmarks/rust/Cargo.toml --check
       - name: Build Rust comparators
         run: cargo build --release --locked --manifest-path benchmarks/rust/Cargo.toml
       - name: Test Rust benchmark validation
         run: cargo test --release --locked --manifest-path benchmarks/rust/Cargo.toml
-      - name: Check Rust formatting
-        run: cargo fmt --manifest-path benchmarks/rust/Cargo.toml --check
       - name: Run benchmark harness tests
         run: python3 -m unittest discover -s scripts -p 'test_benchmark.py'
       - name: Compare every workload against the fastest measured Rust engine

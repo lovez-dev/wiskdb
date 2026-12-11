@@ -562,7 +562,9 @@ fn verify_scans<E: Engine>(db: &E, dataset: &Dataset, count: usize) -> Result<()
             if key.as_slice() != dataset.keys[id].as_slice()
                 || value.as_slice() != dataset.original[id].as_slice()
             {
-                return Err(format!("full scan {scan_idx} verification failed for key {id}").into());
+                return Err(
+                    format!("full scan {scan_idx} verification failed for key {id}").into(),
+                );
             }
         }
     }
@@ -833,7 +835,10 @@ mod tests {
 
         let error = verify_scans(&db, &dataset, count)
             .expect_err("full scan verification must reject corrupt middle bytes");
-        assert_eq!(error.to_string(), "full scan 0 verification failed for key 0");
+        assert_eq!(
+            error.to_string(),
+            "full scan 0 verification failed for key 0"
+        );
         Ok(())
     }
 }
