@@ -1,0 +1,18 @@
+[package]
+name = "rust-kv-bench"
+version = "0.1.0"
+edition = "2024"
+rust-version = "1.90"
+publish = false
+license = "MIT"
+
+[dependencies]
+fjall = "=3.1.13"
+redb = "=5.0.1"
+sled = "=0.34.7"
+surrealkv = "=1.4.0"
+tokio = { version = "=1.54.1", features = ["rt-multi-thread", "time", "sync"] }
+
+[profile.release]
+lto = "thin"
+codegen-units = 1

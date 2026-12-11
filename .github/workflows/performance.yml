@@ -1,0 +1,68 @@
+name: Performance
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: performance-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  compare:
+    name: Matched Rust KV performance
+    runs-on: ubuntu-24.04
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+      - uses: mlugg/setup-zig@d1434d08867e3ee9daa34448df10607b98908d29 # v2
+        with:
+          version: 0.17.1
+      - name: Select Rust toolchain
+        run: rustup default stable
+      - name: Record compilers
+        run: |
+          zig version
+          rustc --version --verbose
+          cargo --version
+      - name: Build checked Zig benchmark
+        run: zig build bench -Doptimize=safe
+      - name: Test Zig benchmark validation
+        run: zig build test-bench -Doptimize=safe
+      - name: Resolve comparator dependencies
+        run: cargo generate-lockfile --manifest-path benchmarks/rust/Cargo.toml
+      - name: Build Rust comparators
+        run: cargo build --release --locked --manifest-path benchmarks/rust/Cargo.toml
+      - name: Test Rust benchmark validation
+        run: cargo test --release --locked --manifest-path benchmarks/rust/Cargo.toml
+      - name: Check Rust formatting
+        run: cargo fmt --manifest-path benchmarks/rust/Cargo.toml --check
+      - name: Run benchmark harness tests
+        run: python3 -m unittest discover -s scripts -p 'test_benchmark.py'
+      - name: Compare every workload against the fastest measured Rust engine
+        run: python3 scripts/benchmark.py
+      - name: Publish comparison table
+        if: always()
+        run: |
+          if [ -f out/benchmarks/summary.md ]; then
+            cat out/benchmarks/summary.md >> "$GITHUB_STEP_SUMMARY"
+          fi
+      - name: Retain raw benchmark evidence
+        if: always()
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        with:
+          name: kv-performance-${{ github.sha }}
+          path: |
+            out/benchmarks/environment.json
+            out/benchmarks/processes.jsonl
+            out/benchmarks/measurements.jsonl
+            out/benchmarks/summary.json
+            out/benchmarks/summary.md
+            benchmarks/rust/Cargo.lock
+          retention-days: 14
+          if-no-files-found: warn

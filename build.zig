@@ -48,6 +48,7 @@ pub fn build(b: *std.Build) void {
             b.path("build.zig.zon"),
             b.path("src"),
             b.path("examples"),
+            b.path("benchmarks/wiskdb.zig"),
         },
         .check = true,
     }).step);
@@ -66,4 +67,22 @@ pub fn build(b: *std.Build) void {
         const install = b.addInstallArtifact(exe, .{});
         examples_step.dependOn(&install.step);
     }
+
+    const benchmark = b.addExecutable(.{
+        .name = "wiskdb-bench",
+        .root_module = b.createModule(.{
+            .root_source_file = b.path("benchmarks/wiskdb.zig"),
+            .target = target,
+            .optimize = optimize,
+            .imports = &.{.{ .name = "wiskdb", .module = mod }},
+        }),
+    });
+    b.step("bench", "Build the checked performance benchmark")
+        .dependOn(&b.addInstallArtifact(benchmark, .{}).step);
+    const benchmark_tests = b.addTest(.{
+        .root_module = benchmark.root_module,
+        .filters = &.{"benchmark validation"},
+    });
+    b.step("test-bench", "Test benchmark result validation")
+        .dependOn(&b.addRunArtifact(benchmark_tests).step);
 }

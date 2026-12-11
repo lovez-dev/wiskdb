@@ -86,6 +86,12 @@ zig build test -Dtest-filter="recovery:"
 zig build test -Dtest-filter="memory stats exclude caller results and drain on close"
 ```
 
+## Performance comparison
+
+See the [benchmark protocol](benchmarks/README.md) for matched comparisons with Fjall, redb,
+sled, and SurrealKV. The `Performance` workflow retains raw results and fails if any workload
+fails correctness checks or does not beat the fastest measured Rust competitor.
+
 ## License
 
 [MIT](LICENSE)

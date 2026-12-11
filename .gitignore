@@ -2,3 +2,6 @@
 zig-out/
 zig-pkg/
 /out/
+/tmp/
+/benchmarks/rust/target/
+__pycache__/
