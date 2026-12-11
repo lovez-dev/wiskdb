@@ -49,8 +49,9 @@ pub fn readFrame(
     };
 }
 
-/// A valid header after `from` distinguishes mid-file corruption from a torn
-/// tail. Probe header CRCs without reading each candidate's payload.
+/// A complete, checksum-valid frame after `from` distinguishes mid-file
+/// corruption from a torn tail. Callers must skip any payload whose enclosing
+/// header still validates: application data may contain entire encoded frames.
 pub fn hasValidFrameAfter(
     file: disk.File,
     io: Io,
@@ -59,30 +60,34 @@ pub fn hasValidFrameAfter(
     const size = try file.length(io.backend);
     var pos = from;
     var buf: [4096]u8 = undefined;
+    var payload: [wf.max_payload_len]u8 = undefined;
     while (pos < size) {
         const want: usize = @min(buf.len, size - pos);
-        const n = try file.readPositionalAll(io.backend, buf[0..want], pos);
-        if (n == 0) {
-            return false;
-        }
+        try disk.preadAll(file, io, buf[0..want], pos);
         var scan: usize = 0;
-        while (std.mem.indexOfPos(u8, buf[0..n], scan, magic)) |m| {
+        while (std.mem.indexOfPos(u8, buf[0..want], scan, magic)) |m| {
+            scan = m + 1;
+            const candidate = pos + m;
+            if (size - candidate < frame_header_len) {
+                return false;
+            }
             var hdr: [frame_header_len]u8 = undefined;
-            disk.preadAll(file, io, &hdr, pos + m) catch |e| switch (e) {
-                error.UnexpectedEof => break, // pattern runs past EOF: not a frame
-                else => return e,
-            };
-            _ = decodeHeader(&hdr) catch {
-                scan = m + 1;
+            try disk.preadAll(file, io, &hdr, candidate);
+            const h = decodeHeader(&hdr) catch continue;
+            if (h.payload_len > size - candidate - frame_header_len) {
                 continue;
-            };
-            return true;
-        }
-        if (n < want) {
-            return false; // short read: file ended
+            }
+            if (h.frame_type == .synced and h.payload_len != 8) {
+                continue;
+            }
+            const bytes = payload[0..h.payload_len];
+            try disk.preadAll(file, io, bytes, candidate + frame_header_len);
+            if (crc.crc32(bytes) == h.payload_crc) {
+                return true;
+            }
         }
         // Keep the last 3 bytes — a magic can straddle the block boundary.
-        pos += if (n > 3) n - 3 else n;
+        pos += if (want > 3) want - 3 else want;
     }
     return false;
 }
@@ -131,6 +136,9 @@ pub const Replay = struct {
 
             switch (f.frame_type) {
                 .synced => {
+                    if (self.pending) {
+                        return self.cleanEnd(io);
+                    }
                     if (f.payload.len != 8) {
                         return error.WalCorrupted; // contract, not a limit
                     }
@@ -174,12 +182,21 @@ pub const Replay = struct {
         }
     }
 
-    /// The stream ends here — or the file is really corrupt: a LATER frame
-    /// that validates proves mid-file corruption; nothing after means a torn
-    /// tail, and `truncate_at` already marks the complete-batch boundary.
+    /// A valid outer header identifies the next frame boundary even when its
+    /// payload is torn or has a bad CRC. Never scan inside that payload: values
+    /// can contain complete WAL frames, including valid payload checksums.
+    /// If the header itself is corrupt, search bytewise for a later full frame.
     fn cleanEnd(self: *Replay, io: Io) ReplayError!?Item {
-        // +1 skips this frame's own magic — its header may well validate.
-        if (try hasValidFrameAfter(self.file, io, self.pos + 1)) {
+        var hdr: [frame_header_len]u8 = undefined;
+        disk.preadAll(self.file, io, &hdr, self.pos) catch |e| switch (e) {
+            error.UnexpectedEof => return null,
+            else => return e,
+        };
+        const scan_from = if (decodeHeader(&hdr)) |h| blk: {
+            const extent: u64 = frame_header_len + @as(u64, h.payload_len);
+            break :blk std.math.add(u64, self.pos, extent) catch return error.WalCorrupted;
+        } else |_| std.math.add(u64, self.pos, 1) catch return error.WalCorrupted;
+        if (try hasValidFrameAfter(self.file, io, scan_from)) {
             return error.WalCorrupted;
         }
         return null;
@@ -347,4 +364,144 @@ test "crash points: every truncation replays a strict batch prefix" {
             try std.testing.expect(got >= 2); // sits after B1
         }
     }
+}
+
+test "wal scan: torn payloads containing frame headers preserve the complete prefix" {
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const io = Io{ .backend = std.testing.io };
+    var wal = try Wal.create(tmp.dir, io, "embedded-tail");
+    defer wal.close(io);
+
+    try wal.append(io, .full, "keep");
+    const boundary = wal.end;
+    const nested_payload = "nested";
+    var payload: [4 + frame_header_len + nested_payload.len + 4]u8 = undefined;
+    @memcpy(payload[0..4], "head");
+    wf.encodeHeader(
+        payload[4..][0..frame_header_len],
+        .full,
+        nested_payload.len,
+        crc.crc32(nested_payload),
+    );
+    @memcpy(payload[4 + frame_header_len ..][0..nested_payload.len], nested_payload);
+    @memcpy(payload[payload.len - 4 ..], "tail");
+    try wal.append(io, .first, &payload);
+    const end = wal.end;
+
+    // Include cuts after a whole nested header and after its checksum-valid
+    // payload, as well as every earlier/later byte in the outer frame.
+    var cut = end + 1;
+    var scratch: [128]u8 = undefined;
+    while (cut > boundary) {
+        cut -= 1;
+        try wal.truncateTo(io, cut);
+        var replay = Replay.init(wal.file, &scratch);
+        try expectBatch("keep", (try replay.next(io)).?);
+        try std.testing.expect((try replay.next(io)) == null);
+        try std.testing.expectEqual(boundary, replay.truncate_at);
+    }
+}
+
+test "wal scan: bad outer payload CRC ignores nested frames but refuses later real frames" {
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const io = Io{ .backend = std.testing.io };
+    var wal = try Wal.create(tmp.dir, io, "embedded-corruption");
+    defer wal.close(io);
+
+    try wal.append(io, .full, "keep");
+    const boundary = wal.end;
+    var payload: [frame_header_len + 1]u8 = undefined;
+    wf.encodeHeader(payload[0..frame_header_len], .full, 1, crc.crc32("x"));
+    payload[frame_header_len] = 'x';
+    try wal.append(io, .full, &payload);
+    // Damage only the outer payload checksum, keeping its header CRC valid.
+    var bad_header: [frame_header_len]u8 = undefined;
+    wf.encodeHeader(&bad_header, .full, payload.len, crc.crc32(&payload) ^ 1);
+    try disk.pwriteAll(wal.file, io, &bad_header, boundary);
+
+    var scratch: [128]u8 = undefined;
+    var replay = Replay.init(wal.file, &scratch);
+    try expectBatch("keep", (try replay.next(io)).?);
+    try std.testing.expect((try replay.next(io)) == null);
+    try std.testing.expectEqual(boundary, replay.truncate_at);
+
+    try wal.append(io, .full, "later");
+    replay = Replay.init(wal.file, &scratch);
+    try expectBatch("keep", (try replay.next(io)).?);
+    try std.testing.expectError(error.WalCorrupted, replay.next(io));
+    try std.testing.expectEqual(boundary, replay.truncate_at);
+}
+
+test "wal scan: candidates require complete payloads and valid payload CRCs" {
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const io = Io{ .backend = std.testing.io };
+    var wal = try Wal.create(tmp.dir, io, "candidates");
+    defer wal.close(io);
+
+    // Place magic across the scan-buffer boundary, after a damaged header.
+    const prefix: [4094]u8 = @splat(0);
+    try disk.pwriteAll(wal.file, io, &prefix, 0);
+    wal.end = prefix.len;
+    const candidate_at = wal.end;
+    try wal.append(io, .full, "candidate");
+    try std.testing.expect(try hasValidFrameAfter(wal.file, io, 0));
+
+    try disk.pwriteAll(wal.file, io, "!", candidate_at + frame_header_len);
+    try std.testing.expect(!try hasValidFrameAfter(wal.file, io, 0));
+    try wal.truncateTo(io, candidate_at + frame_header_len);
+    try std.testing.expect(!try hasValidFrameAfter(wal.file, io, 0));
+
+    // A corrupt header at the expected boundary still refuses a later real
+    // frame, including one whose magic crosses a scan-buffer boundary.
+    try wal.truncateTo(io, candidate_at);
+    try wal.append(io, .full, "later");
+    var scratch: [128]u8 = undefined;
+    var replay = Replay.init(wal.file, &scratch);
+    try std.testing.expectError(error.WalCorrupted, replay.next(io));
+}
+
+test "wal scan: a synced frame cannot publish an incomplete batch tail" {
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const io = Io{ .backend = std.testing.io };
+    var wal = try Wal.create(tmp.dir, io, "synced-tail");
+    defer wal.close(io);
+
+    try wal.append(io, .full, "keep");
+    try wal.appendSynced(io, 3);
+    const boundary = wal.end;
+    try wal.append(io, .first, "incomplete");
+    try wal.appendSynced(io, 8);
+
+    var scratch: [128]u8 = undefined;
+    var replay = Replay.init(wal.file, &scratch);
+    try expectBatch("keep", (try replay.next(io)).?);
+    try expectSynced(3, (try replay.next(io)).?);
+    try std.testing.expect((try replay.next(io)) == null);
+    try std.testing.expectEqual(@as(u64, 3), replay.synced_seq);
+    try std.testing.expectEqual(boundary, replay.truncate_at);
+}
+
+test "wal scan: a batch spanning a synced frame is mid-file corruption" {
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const io = Io{ .backend = std.testing.io };
+    var wal = try Wal.create(tmp.dir, io, "synced-mid");
+    defer wal.close(io);
+
+    try wal.append(io, .full, "keep");
+    const boundary = wal.end;
+    try wal.append(io, .first, "first");
+    try wal.appendSynced(io, 8);
+    try wal.append(io, .last, "last");
+
+    var scratch: [128]u8 = undefined;
+    var replay = Replay.init(wal.file, &scratch);
+    try expectBatch("keep", (try replay.next(io)).?);
+    try std.testing.expectError(error.WalCorrupted, replay.next(io));
+    try std.testing.expectEqual(@as(u64, 0), replay.synced_seq);
+    try std.testing.expectEqual(boundary, replay.truncate_at);
 }

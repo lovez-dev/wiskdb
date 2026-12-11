@@ -121,6 +121,11 @@ pub fn applyBatch(
     }
     const first_seq = coding.getU64(batch[0..8]);
     const count = coding.getU32(batch[8..12]);
+    if (count != 0) {
+        // Writers reserve an exclusive end sequence: maxInt(u64) remains
+        // representable as next_seq and is never assigned to a record.
+        _ = std.math.add(u64, first_seq, count) catch return error.WalCorrupted;
+    }
 
     // Two phases: nothing reaches the MemTable until every record has
     // decoded and every past-watermark pointer verified, so a late failure
@@ -145,6 +150,7 @@ pub fn applyBatch(
     var pos: usize = 12;
     var i: u32 = 0;
     var top_seq: u64 = 0;
+    var invalid_pointer = false;
     while (i < count) : (i += 1) {
         if (pos + 28 > batch.len) {
             return error.WalCorrupted;
@@ -181,11 +187,8 @@ pub fn applyBatch(
             pos += val_len;
         }
         const seq = first_seq + i;
-        if (!deleted and !is_inline and seq > durable) {
-            if (vlog_id == 0) {
-                return false;
-            }
-            if (!try validatePointer(
+        if (!invalid_pointer and !deleted and !is_inline and seq > durable) {
+            invalid_pointer = vlog_id == 0 or !try validatePointer(
                 allocator,
                 &scratch,
                 vlog_files,
@@ -195,9 +198,12 @@ pub fn applyBatch(
                 vlog_off,
                 key,
                 val_len,
-            )) {
-                return false;
-            }
+            );
+        }
+        // Still decode every remaining record and check exact consumption:
+        // malformed bytes are corruption, even after an unverifiable pointer.
+        if (invalid_pointer) {
+            continue;
         }
         if (deleted) {
             try ops.append(allocator, .{ .del = .{ .seq = seq, .key = key } });
@@ -224,6 +230,12 @@ pub fn applyBatch(
         if (seq > top_seq) {
             top_seq = seq;
         }
+    }
+    if (pos != batch.len) {
+        return error.WalCorrupted;
+    }
+    if (invalid_pointer) {
+        return false;
     }
 
     for (ops.items) |op| {
@@ -624,4 +636,189 @@ test "replay: a late invalid pointer leaves the entire batch unapplied" {
     try std.testing.expect(holder.data.get("two", 2) != null);
     try std.testing.expectEqual(@as(u64, 2), max_seq);
     try std.testing.expectEqual(@as(u64, 7), replayable.get(1).?);
+}
+
+fn expectRejectedBatchUnapplied(batch: []const u8) !void {
+    try expectRejectedBatchAtWatermark(batch, 0);
+    try expectRejectedBatchAtWatermark(batch, std.math.maxInt(u64));
+}
+
+fn expectRejectedBatchAtWatermark(batch: []const u8, durable: u64) !void {
+    const allocator = std.testing.allocator;
+    const io = Io{ .backend = std.testing.io };
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const holder = try MemTable.create(allocator, 1);
+    defer holder.release();
+    var files: std.ArrayListUnmanaged(VlogFile) = .empty;
+    defer files.deinit(allocator);
+    var replayable: std.AutoHashMapUnmanaged(u64, u64) = .empty;
+    defer replayable.deinit(allocator);
+    try replayable.put(allocator, 99, 5);
+    var max_seq: u64 = 17;
+
+    try std.testing.expectError(error.WalCorrupted, applyBatch(
+        allocator,
+        &holder.data,
+        &files,
+        tmp.dir,
+        io,
+        batch,
+        durable,
+        &max_seq,
+        7,
+        &replayable,
+    ));
+    try std.testing.expect(holder.data.get("a", std.math.maxInt(u64)) == null);
+    try std.testing.expect(holder.data.get("b", std.math.maxInt(u64)) == null);
+    try std.testing.expectEqual(@as(u64, 17), max_seq);
+    try std.testing.expectEqual(@as(u32, 1), replayable.count());
+    try std.testing.expectEqual(@as(u64, 5), replayable.get(99).?);
+}
+
+fn twoExternalRecords() [12 + 2 * 29]u8 {
+    var batch: [12 + 2 * 29]u8 = @splat(0);
+    coding.putU64(batch[0..8], 18);
+    coding.putU32(batch[8..12], 2);
+    for (0..2) |index| {
+        const pos = 12 + index * 29;
+        coding.putU32(batch[pos + 4 ..][0..4], 1);
+        coding.putU32(batch[pos + 8 ..][0..4], 1);
+        coding.putU64(batch[pos + 12 ..][0..8], 9);
+        batch[pos + 28] = if (index == 0) 'a' else 'b';
+    }
+    return batch;
+}
+
+test "replay: trailing records and bytes reject the whole batch before publication" {
+    var batch = twoExternalRecords();
+    for ([_]u32{ 0, 1 }) |count| {
+        coding.putU32(batch[8..12], count);
+        try expectRejectedBatchUnapplied(&batch);
+    }
+
+    coding.putU32(batch[8..12], 2);
+    var with_tail: [batch.len + 1]u8 = undefined;
+    @memcpy(with_tail[0..batch.len], &batch);
+    with_tail[batch.len] = 0xff;
+    try expectRejectedBatchUnapplied(&with_tail);
+}
+
+test "replay: invalid sequence ranges reject the whole batch before publication" {
+    var batch = twoExternalRecords();
+    for ([_]u64{ std.math.maxInt(u64), std.math.maxInt(u64) - 1 }) |first_seq| {
+        coding.putU64(batch[0..8], first_seq);
+        try expectRejectedBatchUnapplied(&batch);
+    }
+    coding.putU32(batch[8..12], 1);
+    coding.putU64(batch[0..8], std.math.maxInt(u64));
+    try expectRejectedBatchUnapplied(batch[0..41]);
+}
+
+test "replay: the final writable sequence and empty batches retain their format" {
+    const allocator = std.testing.allocator;
+    const io = Io{ .backend = std.testing.io };
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const holder = try MemTable.create(allocator, 1);
+    defer holder.release();
+    var files: std.ArrayListUnmanaged(VlogFile) = .empty;
+    defer files.deinit(allocator);
+    var replayable: std.AutoHashMapUnmanaged(u64, u64) = .empty;
+    defer replayable.deinit(allocator);
+    var max_seq: u64 = 0;
+    var batch = twoExternalRecords();
+    coding.putU64(batch[0..8], std.math.maxInt(u64) - 2);
+
+    try std.testing.expect(try applyBatch(
+        allocator,
+        &holder.data,
+        &files,
+        tmp.dir,
+        io,
+        &batch,
+        std.math.maxInt(u64),
+        &max_seq,
+        7,
+        &replayable,
+    ));
+    try std.testing.expect(holder.data.get("a", std.math.maxInt(u64)) != null);
+    try std.testing.expect(holder.data.get("b", std.math.maxInt(u64)) != null);
+    try std.testing.expectEqual(std.math.maxInt(u64) - 1, max_seq);
+    try std.testing.expectEqual(@as(u64, 7), replayable.get(9).?);
+
+    coding.putU64(batch[0..8], std.math.maxInt(u64));
+    coding.putU32(batch[8..12], 0);
+    try std.testing.expect(try applyBatch(
+        allocator,
+        &holder.data,
+        &files,
+        tmp.dir,
+        io,
+        batch[0..12],
+        0,
+        &max_seq,
+        8,
+        &replayable,
+    ));
+    try std.testing.expectEqual(std.math.maxInt(u64) - 1, max_seq);
+    try std.testing.expectEqual(@as(u64, 7), replayable.get(9).?);
+}
+
+test "replay: invalid pointers cannot bypass structural checks or cause further reads" {
+    const allocator = std.testing.allocator;
+    var faults: disk.TestFaults = .{};
+    const io = Io{ .backend = std.testing.io, .test_faults = &faults };
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var writer = try @import("vlog/writer.zig").Writer.create(tmp.dir, io, 9, 4096);
+    defer writer.close(io);
+    _ = try writer.append(io, 19, 0, "b", "v", null);
+    const holder = try MemTable.create(allocator, 1);
+    defer holder.release();
+    var files: std.ArrayListUnmanaged(VlogFile) = .empty;
+    defer {
+        for (files.items) |file| {
+            file.file.close(io.backend);
+        }
+        files.deinit(allocator);
+    }
+    var replayable: std.AutoHashMapUnmanaged(u64, u64) = .empty;
+    defer replayable.deinit(allocator);
+    var max_seq: u64 = 17;
+    var failing = std.testing.FailingAllocator.init(allocator, .{ .fail_index = 0 });
+    var batch = twoExternalRecords();
+    coding.putU64(batch[24..32], 0);
+    faults.read.arm(null, 0);
+    defer faults.read.disarm();
+
+    // A zero file id invalidates the first pointer. Parsing must continue,
+    // without staging allocations or touching the second record's valid VLog.
+    try std.testing.expect(!try applyBatch(
+        failing.allocator(),
+        &holder.data,
+        &files,
+        tmp.dir,
+        io,
+        &batch,
+        0,
+        &max_seq,
+        7,
+        &replayable,
+    ));
+    try std.testing.expectEqual(@as(usize, 0), faults.read.callCount());
+    try std.testing.expect(!failing.has_induced_failure);
+    try std.testing.expect(holder.data.get("a", 19) == null);
+    try std.testing.expect(holder.data.get("b", 19) == null);
+    try std.testing.expectEqual(@as(u64, 17), max_seq);
+    try std.testing.expectEqual(@as(u32, 0), replayable.count());
+
+    coding.putU32(batch[8..12], 1);
+    try expectRejectedBatchAtWatermark(&batch, 0);
+    coding.putU32(batch[8..12], 2);
+    try expectRejectedBatchAtWatermark(batch[0 .. batch.len - 1], 0);
+    var with_tail: [batch.len + 1]u8 = undefined;
+    @memcpy(with_tail[0..batch.len], &batch);
+    with_tail[batch.len] = 0xff;
+    try expectRejectedBatchAtWatermark(&with_tail, 0);
 }

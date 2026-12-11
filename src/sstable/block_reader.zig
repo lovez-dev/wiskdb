@@ -93,6 +93,8 @@ const KeyBuffer = struct {
 /// inline storage. The block must outlive the iterator's current position.
 /// key/value are valid until repositioning or deinit; init returns no slices.
 pub const BlockIter = struct {
+    const ReadError = error{ BlockCorrupted, SSTableCorrupted, OutOfMemory };
+
     allocator: std.mem.Allocator,
     block: BlockReader = undefined,
     pos: usize = 0,
@@ -108,9 +110,22 @@ pub const BlockIter = struct {
     /// starts at entry `restart_interval × i`, so a seek lands on its
     /// exact entry number without counting).
     ordinal: usize = 0,
+    /// Only data/index blocks encode InternalKeys; metadata blocks use plain keys.
+    internal_keys: bool = false,
 
     pub fn init(allocator: std.mem.Allocator) BlockIter {
         return .{ .allocator = allocator };
+    }
+
+    /// Validate untrusted table keys as they are decoded, before comparisons.
+    pub fn initInternal(allocator: std.mem.Allocator) BlockIter {
+        return .{ .allocator = allocator, .internal_keys = true };
+    }
+
+    fn validateKey(self: *const BlockIter, key: []const u8) error{SSTableCorrupted}!void {
+        if (self.internal_keys) {
+            _ = internal_key.decode(key) catch return error.SSTableCorrupted;
+        }
     }
 
     pub fn deinit(self: *BlockIter) void {
@@ -135,7 +150,7 @@ pub const BlockIter = struct {
         self: *BlockIter,
         at: usize,
         previous: []const u8,
-    ) error{ BlockCorrupted, OutOfMemory }!struct { next: usize, value: []const u8 } {
+    ) ReadError!struct { next: usize, value: []const u8 } {
         const entries = self.block.entries;
         if (at >= entries.len) {
             return error.BlockCorrupted;
@@ -170,6 +185,7 @@ pub const BlockIter = struct {
         const delta = entries[delta_start..delta_end];
         const value = entries[delta_end..value_end];
         if (shared == 0) {
+            try self.validateKey(delta);
             self.key = delta;
             return .{ .next = value_end, .value = value };
         }
@@ -182,11 +198,12 @@ pub const BlockIter = struct {
         @memcpy(bytes[shared..], delta);
         self.front = back;
         self.key = self.keys[back].items();
+        try self.validateKey(self.key);
         return .{ .next = value_end, .value = value };
     }
 
     /// Move to the entry at `pos`; false at end of block.
-    pub fn advance(self: *BlockIter) error{ BlockCorrupted, OutOfMemory }!bool {
+    pub fn advance(self: *BlockIter) ReadError!bool {
         if (self.at_end) {
             return false;
         }
@@ -204,7 +221,7 @@ pub const BlockIter = struct {
     }
 
     /// Rewind to the first entry.
-    pub fn first(self: *BlockIter) error{ BlockCorrupted, OutOfMemory }!bool {
+    pub fn first(self: *BlockIter) ReadError!bool {
         self.pos = 0;
         self.current = null;
         self.key = &.{};
@@ -219,7 +236,7 @@ pub const BlockIter = struct {
     }
 
     /// Rebuild only the final restart bucket, retaining no entry index.
-    pub fn last(self: *BlockIter) error{ BlockCorrupted, OutOfMemory }!bool {
+    pub fn last(self: *BlockIter) ReadError!bool {
         if (self.block.entries.len == 0) {
             return self.first();
         }
@@ -236,7 +253,7 @@ pub const BlockIter = struct {
 
     /// Prefix compression requires reconstructing from the nearest preceding
     /// restart. Work is bounded by one restart bucket; the block stays valid.
-    pub fn prev(self: *BlockIter) error{ BlockCorrupted, OutOfMemory }!bool {
+    pub fn prev(self: *BlockIter) ReadError!bool {
         const target = self.current orelse return false;
         if (target == 0) {
             self.current = null;
@@ -279,12 +296,12 @@ pub const BlockIter = struct {
     /// (`at_end` when none). Binary search the restart buckets, then walk.
     /// target must stay valid throughout the call and must not reference this
     /// iterator's current key/value, which repositioning may replace.
-    pub fn seek(self: *BlockIter, target: []const u8) error{ BlockCorrupted, OutOfMemory }!void {
+    pub fn seek(self: *BlockIter, target: []const u8) ReadError!void {
         return self.seekTarget(target);
     }
 
     /// Search components must outlive this call and cannot alias iterator scratch.
-    pub fn seekTarget(self: *BlockIter, target: anytype) error{ BlockCorrupted, OutOfMemory }!void {
+    pub fn seekTarget(self: *BlockIter, target: anytype) ReadError!void {
         const block = self.block;
         self.pos = 0;
         self.current = null;
@@ -338,7 +355,10 @@ pub const BlockIter = struct {
 
     /// A restart stores its complete key contiguously. Borrow it for binary
     /// search without touching reconstruction buffers or iterator position.
-    fn restartKey(self: *const BlockIter, i: usize) error{BlockCorrupted}![]const u8 {
+    fn restartKey(
+        self: *const BlockIter,
+        i: usize,
+    ) error{ BlockCorrupted, SSTableCorrupted }![]const u8 {
         const entries = self.block.entries;
         const off = BlockReader.restartAt(self.block.tail, i);
         if (off >= entries.len) {
@@ -366,6 +386,7 @@ pub const BlockIter = struct {
         if (value_end > entries.len) {
             return error.BlockCorrupted;
         }
+        try self.validateKey(entries[key_start..key_end]);
         return entries[key_start..key_end];
     }
 };

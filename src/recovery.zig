@@ -60,6 +60,11 @@ pub fn recover(allocator: std.mem.Allocator, io: Io, db_dir: disk.Dir) !Report {
     var manifest_tail = mrec.tail;
     errdefer allocator.free(manifest_name);
     errdefer vs.deinit();
+
+    // Keep an exclusive end sequence representable, as the write path requires.
+    var next_seq = std.math.add(u64, vs.last_sequence, 1) catch {
+        return error.ManifestCorrupted;
+    };
     var committed = try vs.cloneState();
     defer committed.deinit();
 
@@ -202,6 +207,10 @@ pub fn recover(allocator: std.mem.Allocator, io: Io, db_dir: disk.Dir) !Report {
         }
     }
 
+    next_seq = std.math.add(u64, @max(vs.last_sequence, max_replayed_seq), 1) catch {
+        return error.WalCorrupted;
+    };
+
     // Validated replay bytes may still be in the OS cache after a process
     // crash. Make referenced VLogs durable before publishing SSTs/retiring WALs.
     var vlog_entries = vlog_dir.iterate();
@@ -270,7 +279,7 @@ pub fn recover(allocator: std.mem.Allocator, io: Io, db_dir: disk.Dir) !Report {
         .truncated_wal = truncated_wal,
         .log_number = vs.log_number,
         .last_seq = vs.last_sequence,
-        .next_seq = vs.last_sequence + 1,
+        .next_seq = next_seq,
         .replayable = replayable,
     };
 }
@@ -407,7 +416,7 @@ fn seedValueLogReplay(allocator: std.mem.Allocator, io: Io, dir: disk.Dir) !void
 fn expectRecoveryError(
     allocator: std.mem.Allocator,
     result: @typeInfo(@TypeOf(recover)).@"fn".return_type.?,
-    expected: error{ InputOutput, ManifestCorrupted, UnsupportedFormatVersion },
+    expected: error{ InputOutput, ManifestCorrupted, UnsupportedFormatVersion, WalCorrupted },
 ) !void {
     var unexpected = result catch |err| return std.testing.expectEqual(expected, err);
     defer unexpected.deinit(allocator);
@@ -835,4 +844,174 @@ test "recovery: replayed WALs seed the deletion gate's replayable set" {
     try std.testing.expectEqual(@as(?u64, 2), rep.replayable.get(7));
     try std.testing.expectEqual(@as(usize, 1), rep.replayable.count());
     try std.testing.expect(rep.flushed);
+}
+
+test "recovery: invalid batch structure and sequences preserve replay files" {
+    const allocator = std.testing.allocator;
+    const io = Io{ .backend = std.testing.io };
+    const cases = [_]struct { first_seq: u64, count: u32 }{
+        .{ .first_seq = 1, .count = 0 },
+        .{ .first_seq = 1, .count = 1 },
+        .{ .first_seq = std.math.maxInt(u64), .count = 2 },
+        .{ .first_seq = std.math.maxInt(u64) - 1, .count = 2 },
+    };
+    for (cases) |case| {
+        var tmp = std.testing.tmpDir(.{ .iterate = true });
+        defer tmp.cleanup();
+        try setupRecoveryDirs(io, tmp.dir);
+        try initialManifest(allocator, io, tmp.dir, 1, 8);
+        {
+            var writer = try @import("wal/writer.zig").Wal.create(
+                tmp.dir,
+                io,
+                "WAL/000001.wal",
+            );
+            defer writer.close(io);
+            const batch = try inlineBatch(
+                allocator,
+                case.first_seq,
+                &.{ "alpha", "beta" },
+                &.{ "one", "two" },
+            );
+            defer allocator.free(batch);
+            coding.putU32(batch[8..12], case.count);
+            // append computes both frame checksums over the malformed batch.
+            try writer.append(io, .full, batch);
+        }
+        const manifest = try tmp.dir.readFileAlloc(
+            io.backend,
+            "MANIFEST-000007",
+            allocator,
+            .limited(rp.replay_buf_len),
+        );
+        defer allocator.free(manifest);
+        const wal = try tmp.dir.readFileAlloc(
+            io.backend,
+            "WAL/000001.wal",
+            allocator,
+            .limited(rp.replay_buf_len),
+        );
+        defer allocator.free(wal);
+
+        try expectRecoveryError(allocator, recover(allocator, io, tmp.dir), error.WalCorrupted);
+        try expectRecoveryFileBytes(allocator, tmp.dir, "MANIFEST-000007", manifest);
+        try expectRecoveryFileBytes(allocator, tmp.dir, "WAL/000001.wal", wal);
+        var sst_dir = try tmp.dir.openDir(io.backend, "SST", .{ .iterate = true });
+        defer sst_dir.close(io.backend);
+        var entries = sst_dir.iterate();
+        try std.testing.expect(try entries.next(io.backend) == null);
+    }
+}
+
+test "recovery: exhausted manifest sequences fail before WAL and orphan mutation" {
+    const allocator = std.testing.allocator;
+    const io = Io{ .backend = std.testing.io };
+    var tmp = std.testing.tmpDir(.{ .iterate = true });
+    defer tmp.cleanup();
+    try setupRecoveryDirs(io, tmp.dir);
+    try initialManifest(allocator, io, tmp.dir, 1, 8);
+    {
+        var recovered = try mreader.recover(allocator, io, tmp.dir);
+        defer recovered.deinit(allocator);
+        var writer = try mw.Writer.openAppend(
+            allocator,
+            io,
+            tmp.dir,
+            "MANIFEST-000007",
+            recovered.tail,
+        );
+        defer writer.close();
+        try writer.appendEdit(&.{ .last_sequence = std.math.maxInt(u64) });
+    }
+    const wal = try tmp.dir.createFile(io.backend, "WAL/000001.wal", .{});
+    try disk.pwriteAll(wal, io, "torn tail", 0);
+    wal.close(io.backend);
+    const orphan = try tmp.dir.createFile(io.backend, "SST/000099.sst", .{});
+    try disk.pwriteAll(orphan, io, "orphan", 0);
+    orphan.close(io.backend);
+    const manifest = try tmp.dir.readFileAlloc(
+        io.backend,
+        "MANIFEST-000007",
+        allocator,
+        .limited(rp.replay_buf_len),
+    );
+    defer allocator.free(manifest);
+
+    try expectRecoveryError(allocator, recover(allocator, io, tmp.dir), error.ManifestCorrupted);
+    try expectRecoveryFileBytes(allocator, tmp.dir, "MANIFEST-000007", manifest);
+    try expectRecoveryFileBytes(allocator, tmp.dir, "WAL/000001.wal", "torn tail");
+    try expectRecoveryFileBytes(allocator, tmp.dir, "SST/000099.sst", "orphan");
+}
+
+test "recovery: the final writable sequence reopens with a representable next sequence" {
+    const allocator = std.testing.allocator;
+    const io = Io{ .backend = std.testing.io };
+    var tmp = std.testing.tmpDir(.{ .iterate = true });
+    defer tmp.cleanup();
+    try setupRecoveryDirs(io, tmp.dir);
+    try initialManifest(allocator, io, tmp.dir, 1, 8);
+    {
+        var writer = try @import("wal/writer.zig").Wal.create(tmp.dir, io, "WAL/000001.wal");
+        defer writer.close(io);
+        const batch = try inlineBatch(
+            allocator,
+            std.math.maxInt(u64) - 1,
+            &.{"alpha"},
+            &.{"one"},
+        );
+        defer allocator.free(batch);
+        try writer.append(io, .full, batch);
+    }
+
+    {
+        var report = try recover(allocator, io, tmp.dir);
+        defer report.deinit(allocator);
+        try std.testing.expect(report.flushed);
+        try std.testing.expectEqual(std.math.maxInt(u64) - 1, report.last_seq);
+        try std.testing.expectEqual(std.math.maxInt(u64), report.next_seq);
+    }
+    var reopened = try recover(allocator, io, tmp.dir);
+    defer reopened.deinit(allocator);
+    try std.testing.expectEqual(std.math.maxInt(u64) - 1, reopened.last_seq);
+    try std.testing.expectEqual(std.math.maxInt(u64), reopened.next_seq);
+}
+
+test "recovery: an invalid pointer with trailing bytes preserves the WAL as corruption" {
+    const allocator = std.testing.allocator;
+    const io = Io{ .backend = std.testing.io };
+    var tmp = std.testing.tmpDir(.{ .iterate = true });
+    defer tmp.cleanup();
+    try setupRecoveryDirs(io, tmp.dir);
+    try initialManifest(allocator, io, tmp.dir, 1, 8);
+    const valid_structure = try vlogBatch(allocator, 1, "alpha", 9);
+    defer allocator.free(valid_structure);
+    const malformed = try allocator.alloc(u8, valid_structure.len + 1);
+    defer allocator.free(malformed);
+    @memcpy(malformed[0..valid_structure.len], valid_structure);
+    malformed[valid_structure.len] = 0xff;
+    {
+        var writer = try @import("wal/writer.zig").Wal.create(tmp.dir, io, "WAL/000001.wal");
+        defer writer.close(io);
+        // No VLog 9 and no SYNCED watermark: the pointer is unverifiable,
+        // but the checksum-valid trailing byte forbids disposable-tail recovery.
+        try writer.append(io, .full, malformed);
+    }
+    const original = try tmp.dir.readFileAlloc(
+        io.backend,
+        "WAL/000001.wal",
+        allocator,
+        .limited(rp.replay_buf_len),
+    );
+    defer allocator.free(original);
+    const manifest = try tmp.dir.readFileAlloc(
+        io.backend,
+        "MANIFEST-000007",
+        allocator,
+        .limited(rp.replay_buf_len),
+    );
+    defer allocator.free(manifest);
+
+    try expectRecoveryError(allocator, recover(allocator, io, tmp.dir), error.WalCorrupted);
+    try expectRecoveryFileBytes(allocator, tmp.dir, "WAL/000001.wal", original);
+    try expectRecoveryFileBytes(allocator, tmp.dir, "MANIFEST-000007", manifest);
 }

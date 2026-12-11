@@ -119,7 +119,7 @@ pub const TableReader = struct {
         defer allocator.free(rb.alloc);
         const index_block = try bi.BlockReader.init(rb.data);
 
-        var iter = bi.BlockIter.init(allocator);
+        var iter = bi.BlockIter.initInternal(allocator);
         defer iter.deinit();
         iter.resetTo(index_block);
         var idx_count: usize = 0;
@@ -290,14 +290,7 @@ pub const TableReader = struct {
             return error.BlockCorrupted;
         }
         const unc_len: u32 = coding.getU32(stored[0..4]);
-        if (unc_len > 16 << 20) {
-            return error.BlockCorrupted; // a corrupt prefix must not drive a giant alloc
-        }
-
-        const unc = try allocator.alloc(u8, unc_len);
-        errdefer allocator.free(unc);
-
-        try inflateRaw(stored[4..], unc);
+        const unc = try inflateAlloc(allocator, stored[4..], unc_len);
 
         allocator.free(buf);
         return .{ .data = unc, .alloc = unc };
@@ -506,7 +499,7 @@ pub const TableReader = struct {
                 break :blk rb.?.data;
             };
         const blk = try bi.BlockReader.init(block_bytes);
-        var it = bi.BlockIter.init(self.allocator);
+        var it = bi.BlockIter.initInternal(self.allocator);
         defer it.deinit();
         it.resetTo(blk);
         try it.seekTarget(target);
@@ -535,7 +528,7 @@ pub const TableReader = struct {
         index_valid: bool = false,
 
         pub fn init(t: *TableReader) TableIter {
-            return .{ .table = t, .iter = bi.BlockIter.init(t.allocator) };
+            return .{ .table = t, .iter = bi.BlockIter.initInternal(t.allocator) };
         }
 
         /// Limited user scans reuse point-read blocks. Bulk maintenance keeps
@@ -737,6 +730,30 @@ fn destroy(t: *TableReader) void {
     const holder: *RcTable = @fieldParentPtr("data", t);
     t.deinit();
     alloc.destroy(holder);
+}
+
+/// Grow from actual decoder output instead of trusting the stored size prefix.
+/// A forged large prefix with a tiny stream cannot cause a prefix-sized allocation.
+fn inflateAlloc(
+    allocator: std.mem.Allocator,
+    compressed: []const u8,
+    expected_len: u32,
+) error{ BlockCorrupted, OutOfMemory }![]u8 {
+    var input = std.Io.Reader.fixed(compressed);
+    var window: [flate.max_window_len]u8 = undefined;
+    var decompressor = flate.Decompress.init(&input, .raw, &window);
+    const decoded = decompressor.reader.allocRemaining(
+        allocator,
+        .limited(@as(usize, expected_len)),
+    ) catch |err| switch (err) {
+        error.OutOfMemory => return error.OutOfMemory,
+        else => return error.BlockCorrupted,
+    };
+    errdefer allocator.free(decoded);
+    if (decoded.len != expected_len or input.seek != compressed.len) {
+        return error.BlockCorrupted;
+    }
+    return decoded;
 }
 
 /// Decode one complete raw DEFLATE stream into an exactly sized block.
@@ -1913,4 +1930,173 @@ test "table reader: transferred raw and deflate blocks release their owner throu
             );
         }
     }
+}
+
+/// Minimal checksum-valid table with independently chosen external keys.
+fn buildKeyFixture(
+    allocator: std.mem.Allocator,
+    index_key: []const u8,
+    data_keys: []const []const u8,
+) ![]u8 {
+    const BlockBuilder = @import("block_builder.zig").BlockBuilder;
+    var data = try BlockBuilder.init(allocator);
+    defer data.deinit();
+    for (data_keys) |key| {
+        try data.add(key, "value");
+    }
+    try data.finish();
+
+    var index = try BlockBuilder.init(allocator);
+    defer index.deinit();
+    var encoded: [20]u8 = undefined;
+    const encoded_len = try sst.encodeHandle(
+        .{ .offset = 0, .size = data.data.items.len },
+        &encoded,
+    );
+    try index.add(index_key, encoded[0..encoded_len]);
+    try index.finish();
+
+    var meta = try BlockBuilder.init(allocator);
+    defer meta.deinit();
+    // Metadata keys need not be InternalKeys, even when shorter than the suffix.
+    try meta.add("p", encoded[0..encoded_len]);
+    try meta.finish();
+
+    var image: std.ArrayListUnmanaged(u8) = .empty;
+    errdefer image.deinit(allocator);
+    var handles: [3]sst.BlockHandle = undefined;
+    for ([_][]const u8{ data.data.items, index.data.items, meta.data.items }, 0..) |block, i| {
+        handles[i] = .{ .offset = image.items.len, .size = block.len };
+        try image.appendSlice(allocator, block);
+        var trailer: [sst.trailer_len]u8 = undefined;
+        sst.writeTrailer(&trailer, block, sst.block_type_none);
+        try image.appendSlice(allocator, &trailer);
+    }
+    var footer: [sst.footer_len]u8 = undefined;
+    sst.encodeFooter(&footer, .{ .index = handles[1], .metaindex = handles[2] });
+    try image.appendSlice(allocator, &footer);
+    return image.toOwnedSlice(allocator);
+}
+
+test "table reader: malformed external internal keys return corruption before comparison" {
+    const allocator = std.testing.allocator;
+    const io = Io{ .backend = std.testing.io };
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var valid: [10]u8 = undefined;
+    _ = try internal_key.encode("k", 1, .put, &valid);
+    var invalid_kind = valid;
+    invalid_kind[invalid_kind.len - 1] = 2;
+
+    for ([_][]const u8{ "", "a", "12345678", &invalid_kind }) |bad| {
+        for ([_]bool{ false, true }) |bad_index| {
+            const image = try buildKeyFixture(
+                allocator,
+                if (bad_index) bad else &valid,
+                &.{if (bad_index) &valid else bad},
+            );
+            defer allocator.free(image);
+            const file = try tmp.dir.createFile(io.backend, "keys.sst", .{ .truncate = true });
+            try disk.pwriteAll(file, io, image, 0);
+            file.close(io.backend);
+
+            if (bad_index) {
+                try std.testing.expectError(
+                    error.SSTableCorrupted,
+                    TableReader.open(allocator, io, tmp.dir, "keys.sst"),
+                );
+                continue;
+            }
+            var table = try TableReader.open(allocator, io, tmp.dir, "keys.sst");
+            defer table.deinit();
+            try std.testing.expectError(error.SSTableCorrupted, table.get(&valid));
+            var iter = TableReader.TableIter.init(&table);
+            defer iter.deinit();
+            try std.testing.expectError(error.SSTableCorrupted, iter.seekToFirst());
+            try std.testing.expectError(error.SSTableCorrupted, iter.seekToLast());
+            try std.testing.expectError(error.SSTableCorrupted, iter.seek(&valid));
+        }
+    }
+
+    // A malformed delta after a valid key is also checked during reconstruction.
+    const image = try buildKeyFixture(allocator, &valid, &.{ &valid, "k" });
+    defer allocator.free(image);
+    const file = try tmp.dir.createFile(io.backend, "delta.sst", .{ .truncate = true });
+    try disk.pwriteAll(file, io, image, 0);
+    file.close(io.backend);
+    var table = try TableReader.open(allocator, io, tmp.dir, "delta.sst");
+    defer table.deinit();
+    var iter = TableReader.TableIter.init(&table);
+    defer iter.deinit();
+    try iter.seekToFirst();
+    try std.testing.expectEqualSlices(u8, &valid, iter.key());
+    try std.testing.expectError(error.SSTableCorrupted, iter.next());
+    try std.testing.expectError(error.SSTableCorrupted, iter.seekToLast());
+}
+
+test "table reader: deflate blocks larger than sixteen MiB round-trip" {
+    const allocator = std.testing.allocator;
+    const io = Io{ .backend = std.testing.io };
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var builder = try TableBuilder.init(allocator, .{ .compression = .deflate });
+    defer builder.deinit();
+    var key: [10]u8 = undefined;
+    _ = try internal_key.encode("k", 1, .put, &key);
+    const value = try allocator.alloc(u8, (16 << 20) + 1);
+    defer allocator.free(value);
+    @memset(value, 0);
+    try builder.add(&key, value);
+    const image = try builder.finish();
+    const file = try tmp.dir.createFile(io.backend, "large.sst", .{ .truncate = true });
+    try disk.pwriteAll(file, io, image, 0);
+    file.close(io.backend);
+
+    var table = try TableReader.open(allocator, io, tmp.dir, "large.sst");
+    defer table.deinit();
+    const handle = table.point_index[0].handle;
+    try std.testing.expectEqual(sst.block_type_deflate, image[handle.offset + handle.size]);
+    try std.testing.expect(coding.getU32(image[handle.offset..][0..4]) > 16 << 20);
+    const got = (try table.get(&key)).?;
+    defer allocator.free(got);
+    try std.testing.expectEqualSlices(u8, value, got);
+    var iter = TableReader.TableIter.init(&table);
+    defer iter.deinit();
+    try iter.seekToFirst();
+    try std.testing.expectEqualSlices(u8, value, iter.value());
+    try iter.next();
+    try std.testing.expect(!iter.valid());
+}
+
+test "table reader: forged deflate lengths do not drive eager allocation" {
+    // A tiny valid stream claims nearly 4 GiB. A bounded allocator must see
+    // corruption rather than exhaustion from allocating the claimed prefix.
+    var memory: [128 * 1024]u8 = undefined;
+    var bounded = std.heap.FixedBufferAllocator.init(&memory);
+    const hello = "\xcb\x48\xcd\xc9\xc9\x07\x00";
+    for ([_]u32{ 0, 4, 6, std.math.maxInt(u32) }) |length| {
+        try std.testing.expectError(error.BlockCorrupted, inflateAlloc(
+            bounded.allocator(),
+            hello,
+            length,
+        ));
+        bounded.reset();
+    }
+    const empty = try inflateAlloc(bounded.allocator(), "\x03\x00", 0);
+    try std.testing.expectEqual(@as(usize, 0), empty.len);
+    bounded.allocator().free(empty);
+    try std.testing.expectError(error.BlockCorrupted, inflateAlloc(
+        bounded.allocator(),
+        hello[0 .. hello.len - 1],
+        5,
+    ));
+    bounded.reset();
+    const decoded = try inflateAlloc(bounded.allocator(), hello, 5);
+    try std.testing.expectEqualStrings("hello", decoded);
+    bounded.allocator().free(decoded);
+    try std.testing.expectError(error.BlockCorrupted, inflateAlloc(
+        bounded.allocator(),
+        hello ++ "\x00",
+        5,
+    ));
 }
