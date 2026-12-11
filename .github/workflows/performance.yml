@@ -149,7 +149,7 @@ jobs:
               for engine in ("wiskdb", "fjall"):
                   label = f"strace-{engine}-{mode}-{count}-{size}"
                   run(label, ["strace", "-c", "-f", "-e",
-                      "trace=fsync,fdatasync,pwrite64,write,pread64,read,ftruncate",
+                      "trace=fsync,fdatasync,pwrite64,pwritev,pwritev2,write,writev,pread64,preadv,preadv2,read,readv,ftruncate,msync",
                       "-o", str(output / (label + ".summary")), "--"] + benchmark(
                           engine, label, count, size, mode), 620)
           failures = [record["label"] for record in commands
