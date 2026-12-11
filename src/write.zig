@@ -1039,10 +1039,10 @@ test "full-value WAL: durable watermark never bypasses VLog publication barriers
             db.write_mutex.unlock(io);
             try std.testing.expectError(error.InputOutput, db.close());
         }
-        var wal_dir = try tmp.dir.openDir(io.backend, "wal", .{});
+        var wal_dir = try tmp.dir.openDir(io.backend, "WAL", .{});
         defer wal_dir.close(io.backend);
         try wal_dir.access(io.backend, wal_name, .{});
-        var sst_dir = try tmp.dir.openDir(io.backend, "sst", .{ .iterate = true });
+        var sst_dir = try tmp.dir.openDir(io.backend, "SST", .{ .iterate = true });
         defer sst_dir.close(io.backend);
         var entries = sst_dir.iterate();
         try std.testing.expect((try entries.next(io.backend)) == null);
@@ -1161,18 +1161,113 @@ test "full-value WAL: rotation persists old files and protects real runtime poin
     const old_id = db.vlog.writer.file_id;
     faults.sync.arm(db.vlog.writer.file.handle, std.math.maxInt(usize));
     try writeBatch(&db, &ops);
-    try std.testing.expectEqual(@as(usize, 1), faults.sync.callCount());
+    // The raw handle may be reused by later file or directory syncs after rotation.
+    // The failure test below proves the old-file barrier precedes replacement.
+    try std.testing.expect(faults.sync.callCount() >= 1);
     faults.sync.disarm();
     try std.testing.expect(db.vlog.writer.file_id > old_id);
     try std.testing.expect(db.vlog.writer.content_dirty);
     try std.testing.expect(db.vlog.replayableProtected(io, old_id, db.wal_id));
     try std.testing.expect(db.vlog.replayableProtected(io, db.vlog.writer.file_id, db.wal_id));
+    for (ops) |op| {
+        const entry = op.put;
+        const header = try ivfmt.Header.decode(db.memtables.current.data.get(
+            entry.key,
+            db.last_seq.load(.acquire),
+        ).?);
+        try std.testing.expect(!header.isInline());
+        const expected_id = if (std.mem.eql(u8, entry.key, "old"))
+            old_id
+        else
+            db.vlog.writer.file_id;
+        try std.testing.expectEqual(expected_id, header.file_id);
+    }
     try expectBatch(&db, &ops);
     try db.flush();
     try std.testing.expect(!db.vlog.writer.content_dirty);
     try expectBatch(&db, &ops);
     try db.collectGarbage();
     try expectBatch(&db, &ops);
+    try db.close();
+    var reopened = try Db.open(allocator, io, tmp.dir, .{
+        .durability = .sync,
+        .automatic_gc = false,
+    });
+    defer reopened.deinit();
+    try expectBatch(&reopened, &ops);
+}
+
+test "full-value WAL: failed old-file barrier prevents rotation and batch publication" {
+    const disk = @import("io/io.zig");
+    const allocator = std.testing.allocator;
+    var faults: disk.TestFaults = .{};
+    const io = Io{ .backend = std.testing.io, .test_faults = &faults };
+    var tmp = std.testing.tmpDir(.{ .iterate = true });
+    defer tmp.cleanup();
+    var db = try Db.open(allocator, io, tmp.dir, .{
+        .durability = .sync,
+        .automatic_gc = false,
+        .vlog_file_size = @import("vlog/manager.zig").min_file_size,
+    });
+    defer db.deinit();
+    const confirmed: [4096]u8 = @splat('c');
+    try db.put("confirmed", &confirmed);
+    db.worker.waitIdle();
+    const old_id = db.vlog.writer.file_id;
+    const old_file = db.vlog.writer.file;
+    const last_seq = db.last_seq.load(.acquire);
+    const durable_seq = db.durable_seq.load(.acquire);
+    const wal_end = db.wal.end;
+    const large = try allocator.alloc(
+        u8,
+        @intCast(db.options.vlog_file_size - db.vlog.writer.size - 100),
+    );
+    defer allocator.free(large);
+    @memset(large, 'o');
+    const small: [4096]u8 = @splat('n');
+    const ops = [_]Op{
+        .{ .put = .{ .key = "old", .value = large } },
+        .{ .put = .{ .key = "new", .value = &small } },
+    };
+
+    // Fail the old file's first barrier while its handle still identifies it.
+    // Rotation must stop before closing it or creating a replacement file.
+    faults.sync.arm(old_file.handle, 0);
+    try std.testing.expectError(error.InputOutput, writeBatch(&db, &ops));
+    try std.testing.expectEqual(@as(usize, 1), faults.sync.callCount());
+    faults.sync.disarm();
+    try std.testing.expectEqual(old_id, db.vlog.writer.file_id);
+    try std.testing.expectEqual(old_file.handle, db.vlog.writer.file.handle);
+    try std.testing.expectEqual(db.vlog.writer.size, try old_file.length(io.backend));
+    try std.testing.expect(db.vlog.writer.content_dirty);
+    try std.testing.expectEqual(last_seq, db.last_seq.load(.acquire));
+    try std.testing.expectEqual(durable_seq, db.durable_seq.load(.acquire));
+    try std.testing.expectEqual(wal_end, db.wal.end);
+    try std.testing.expect((try db.get("old")) == null);
+    try std.testing.expect((try db.get("new")) == null);
+    try expectBatch(&db, &.{.{ .put = .{ .key = "confirmed", .value = &confirmed } }});
+    {
+        var vlog_dir = try tmp.dir.openDir(io.backend, "VLOG", .{ .iterate = true });
+        defer vlog_dir.close(io.backend);
+        var entries = vlog_dir.iterate();
+        try std.testing.expect((try entries.next(io.backend)) != null);
+        try std.testing.expect((try entries.next(io.backend)) == null);
+    }
+
+    // Preserve the failed boundary: terminal cleanup must not retry persistence
+    // or publish an SST containing any part of the unacknowledged batch.
+    db.write_mutex.lockUncancelable(io);
+    db.background_error = error.WriteFailed;
+    db.write_mutex.unlock(io);
+    try std.testing.expectError(error.WriteFailed, db.close());
+    var reopened = try Db.open(allocator, io, tmp.dir, .{
+        .durability = .sync,
+        .automatic_gc = false,
+    });
+    defer reopened.deinit();
+    try expectBatch(&reopened, &.{.{ .put = .{ .key = "confirmed", .value = &confirmed } }});
+    try std.testing.expect((try reopened.get("old")) == null);
+    try std.testing.expect((try reopened.get("new")) == null);
 }
 
 test "full-value WAL: invalid lengths fail before sequence allocation and VLog appends" {
