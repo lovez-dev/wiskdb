@@ -284,6 +284,26 @@ impl Engine for Redb {
     }
 }
 
+// sled may release its final file lock from a background owner after Db::drop.
+// Reopening happens outside measured operations; only transient lock errors retry.
+fn retry_sled_open<T>(
+    retries: usize,
+    mut open: impl FnMut() -> std::result::Result<T, sled::Error>,
+    mut wait: impl FnMut(),
+) -> std::result::Result<T, sled::Error> {
+    for attempt in 0..=retries {
+        match open() {
+            Err(sled::Error::Io(error))
+                if error.kind() == io::ErrorKind::WouldBlock && attempt < retries =>
+            {
+                wait();
+            }
+            result => return result,
+        }
+    }
+    unreachable!("the final attempt returns its result")
+}
+
 struct Sled {
     db: sled::Db,
     durability: Durability,
@@ -291,11 +311,15 @@ struct Sled {
 
 impl Sled {
     fn open(config: &Config) -> Result<Self> {
-        let db = sled::Config::new()
+        let options = sled::Config::new()
             .path(&config.path)
             .cache_capacity(CACHE_BYTES as u64)
-            .flush_every_ms(None)
-            .open()?;
+            .flush_every_ms(None);
+        let db = retry_sled_open(
+            999,
+            || options.clone().open(),
+            || std::thread::sleep(std::time::Duration::from_millis(5)),
+        )?;
         Ok(Self {
             db,
             durability: config.durability,
@@ -840,5 +864,64 @@ mod tests {
             "full scan 0 verification failed for key 0"
         );
         Ok(())
+    }
+
+    #[test]
+    fn sled_lock_retry_succeeds_after_transient_background_lock() {
+        let mut attempts = 0;
+        let mut waits = 0;
+        let result = retry_sled_open(
+            3,
+            || {
+                attempts += 1;
+                if attempts <= 2 {
+                    Err(sled::Error::Io(io::Error::from(io::ErrorKind::WouldBlock)))
+                } else {
+                    Ok(17)
+                }
+            },
+            || waits += 1,
+        );
+        assert_eq!(result.unwrap(), 17);
+        assert_eq!(attempts, 3);
+        assert_eq!(waits, 2);
+    }
+
+    #[test]
+    fn sled_lock_retry_is_bounded_and_preserves_the_final_error() {
+        let mut attempts = 0;
+        let mut waits = 0;
+        let result: std::result::Result<(), sled::Error> = retry_sled_open(
+            3,
+            || {
+                attempts += 1;
+                Err(sled::Error::Io(io::Error::from(io::ErrorKind::WouldBlock)))
+            },
+            || waits += 1,
+        );
+        let sled::Error::Io(error) = result.unwrap_err() else {
+            panic!("expected the original I/O error");
+        };
+        assert_eq!(error.kind(), io::ErrorKind::WouldBlock);
+        assert_eq!(attempts, 4);
+        assert_eq!(waits, 3);
+    }
+
+    #[test]
+    fn sled_lock_retry_never_retries_other_errors() {
+        let mut attempts = 0;
+        let result: std::result::Result<(), sled::Error> = retry_sled_open(
+            3,
+            || {
+                attempts += 1;
+                Err(sled::Error::Io(io::Error::from(io::ErrorKind::PermissionDenied)))
+            },
+            || panic!("non-transient errors must not wait"),
+        );
+        let sled::Error::Io(error) = result.unwrap_err() else {
+            panic!("expected the original I/O error");
+        };
+        assert_eq!(error.kind(), io::ErrorKind::PermissionDenied);
+        assert_eq!(attempts, 1);
     }
 }
