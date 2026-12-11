@@ -58,6 +58,7 @@ fn burst(db: *Db, with_batch: bool, inject_sync_failure: bool) ![8]Worker {
         }
     }
 
+    const timer = std.Io.Clock.awake.now(std.testing.io);
     for (&workers, 0..) |*worker, i| {
         worker.* = .{
             .db = db,
@@ -66,15 +67,15 @@ fn burst(db: *Db, with_batch: bool, inject_sync_failure: bool) ![8]Worker {
         };
         threads[i] = try std.Thread.spawn(.{}, Worker.run, .{worker});
         started += 1;
-    }
-
-    const timer = std.Io.Clock.awake.now(std.testing.io);
-    while (db.writeStats().requests != workers.len) {
-        const elapsed = timer.untilNow(std.testing.io, .awake).nanoseconds;
-        if (elapsed > 5 * std.time.ns_per_s) {
-            return error.WriterQueueDidNotFill;
+        // Keep the explicit batch between singleton groups regardless of the
+        // scheduler's thread-start order. The write lock holds all callers.
+        while (db.writeStats().requests != i + 1) {
+            const elapsed = timer.untilNow(std.testing.io, .awake).nanoseconds;
+            if (elapsed > 5 * std.time.ns_per_s) {
+                return error.WriterQueueDidNotFill;
+            }
+            try std.Io.sleep(std.testing.io, .fromMicroseconds(100), .awake);
         }
-        try std.Io.sleep(std.testing.io, .fromMicroseconds(100), .awake);
     }
 
     db.write_mutex.unlock(db.io);
