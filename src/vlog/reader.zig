@@ -72,7 +72,7 @@ pub const Reader = struct {
     validation_checks: if (@import("builtin").is_test) std.atomic.Value(usize) else void =
         if (@import("builtin").is_test) .init(0) else {},
 
-    const page_bytes = 64 * 1024;
+    const page_bytes = @import("../cache/block_cache.zig").vlog_page_bytes;
     const page_namespace: u64 = 1 << 63;
 
     pub fn open(

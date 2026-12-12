@@ -11,9 +11,14 @@ const disk = @import("../io/io.zig");
 const coding = @import("../util/coding.zig");
 const Target = @import("../util/read_target.zig").Target;
 
-pub const vlog_page_bytes = 65536;
-const vlog_page_bitmap_bytes = 1024;
-pub const vlog_page_allocation_bytes = vlog_page_bytes + vlog_page_bitmap_bytes;
+pub const vlog_page_bytes = 8192;
+const vlog_page_bitmap_bits = vlog_page_bytes / vlog_format.entry_align;
+const vlog_page_bitmap_bytes = (vlog_page_bitmap_bits + 7) / 8;
+pub const vlog_page_allocation_bytes = std.math.add(
+    usize,
+    vlog_page_bytes,
+    vlog_page_bitmap_bytes,
+) catch unreachable;
 const vlog_page_namespace: u64 = 1 << 63;
 
 pub const Key = struct { file_id: u64, offset: u64 };
