@@ -86,8 +86,7 @@ jobs:
         with:
           name: profile-write-2bcfe64-${{ github.run_id }}
           path: |
-            tmp/profile-write-2bcfe64-evidence/**
-            !tmp/profile-write-2bcfe64-evidence/*-database/**
+            tmp/profile-write-2bcfe64-evidence-upload/**
             zig-out/bin/wiskdb-bench
             benchmarks/profile_write_2bcfe64.zig
             profile.build.zig

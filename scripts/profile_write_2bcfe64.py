@@ -32,7 +32,17 @@ STARTING = False
 PROCESS_RECORD = f"owned-processes-{os.getpid()}.json"
 PROCESSES = {}
 FAILURES = []
-
+SUPERVISOR_SERIAL = 0
+HOST_REQUIRED = ("stat", "loadavg", "meminfo", "diskstats")
+PRESSURE_REQUIRED = ("cpu", "memory", "io")
+PROCESS_REQUIRED = ("stat", "cmdline", "io", "status")
+# No perf analysis stderr is currently known to be harmless for this pinned invocation.
+ANALYSIS_STDERR_ALLOWLIST = ()
+RAW_PRIVILEGED = tuple(
+    OUT / f"{durability}-{count}-{size}-cpu{suffix}"
+    for durability, count, size in CONFIGS
+    for suffix in (".perf.data", "-stat.csv")
+)
 
 class DiagnosticCancelled(BaseException):
     pass
@@ -43,6 +53,90 @@ def process_start(pid):
         return Path(f"/proc/{pid}/stat").read_text().rsplit(")", 1)[1].split()[19]
     except FileNotFoundError:
         return None
+
+
+def supervise(receipt, command):
+    """Root subreaper: retain ownership even when sudo changes sessions or process groups."""
+    import ctypes
+
+    if ctypes.CDLL(None, use_errno=True).prctl(36, 1, 0, 0, 0) != 0:  # PR_SET_CHILD_SUBREAPER
+        raise OSError(ctypes.get_errno(), "Cannot enable diagnostic child subreaper")
+    stopping = False
+
+    def request_stop(_signum, _frame):
+        nonlocal stopping
+        stopping = True
+
+    signal.signal(signal.SIGINT, request_stop)
+    signal.signal(signal.SIGTERM, request_stop)
+    receipt = Path(receipt)
+
+    def record(state):
+        temporary = receipt.with_suffix(".pending")
+        temporary.write_text(json.dumps({"pid": os.getpid(), "start": process_start(os.getpid()),
+                                         "state": state}) + "\n")
+        temporary.chmod(0o644)
+        temporary.replace(receipt)
+
+    record("running")
+    child = subprocess.Popen(command)
+    result = None
+    deadline = None
+    while True:
+        stopping = stopping or receipt.with_suffix(".stop").exists()
+        no_children = False
+        while True:
+            try:
+                pid, status = os.waitpid(-1, os.WNOHANG)
+            except ChildProcessError:
+                no_children = True
+                break
+            if pid == 0:
+                break
+            if pid == child.pid:
+                result = os.waitstatus_to_exitcode(status)
+                child.returncode = result
+                stopping = True
+        if no_children:
+            record("closed")
+            return result if result is not None and result >= 0 else 130
+        if stopping:
+            if deadline is None:
+                deadline = time.monotonic() + 3
+            signum = signal.SIGKILL if time.monotonic() >= deadline else signal.SIGTERM
+            # Only direct children of this dedicated subreaper are signaled. Orphaned
+            # grandchildren are adopted here and handled on the next iteration.
+            for entry in Path("/proc").iterdir():
+                if not entry.name.isdigit():
+                    continue
+                descriptor = None
+                try:
+                    # pidfd pins the identity while checking parentage; PID reuse must
+                    # never turn cancellation into a signal to an unrelated process.
+                    descriptor = os.pidfd_open(int(entry.name))
+                    fields = (entry / "stat").read_text().rsplit(")", 1)[1].split()
+                    if int(fields[1]) == os.getpid():
+                        signal.pidfd_send_signal(descriptor, signum)
+                except (FileNotFoundError, ProcessLookupError):
+                    continue
+                finally:
+                    if descriptor is not None:
+                        os.close(descriptor)
+        time.sleep(0.02)
+
+
+def supervisor_closed(record):
+    receipt = Path(record["supervisor"])
+    if not receipt.exists():
+        return False
+    state = json.loads(receipt.read_text())
+    return (state["state"] == "closed" and
+            process_start(state["pid"]) != state["start"])
+
+
+def stop_supervisor(record):
+    # A private control file avoids signaling a potentially reused numeric PID.
+    Path(record["supervisor"]).with_suffix(".stop").touch()
 
 
 def signal_group(pid, signum):
@@ -73,7 +167,23 @@ def group_alive(pid):
 
 
 def stop_owned(process):
-    # The group may outlive its leader; give every descendant time to close raw files.
+    record = OWNED[process.pid]
+    # A privileged supervisor reaps regrouped descendants before its closed receipt.
+    if "supervisor" in record:
+        deadline = time.monotonic() + 20
+        while not supervisor_closed(record) and time.monotonic() < deadline:
+            stop_supervisor(record)
+            process.poll()
+            time.sleep(0.05)
+        if not supervisor_closed(record):
+            raise RuntimeError("Supervisor did not prove all owned descendants exited")
+        process.wait(timeout=10)
+        if group_alive(process.pid):
+            raise RuntimeError("Supervisor wrapper group still active after descendant closure")
+        PROCESSES.pop(process.pid, None)
+        OWNED.pop(process.pid, None)
+        save(PROCESS_RECORD, list(OWNED.values()))
+        return
     signal_group(process.pid, signal.SIGTERM)
     deadline = time.monotonic() + 5
     while group_alive(process.pid) and time.monotonic() < deadline:
@@ -81,9 +191,6 @@ def stop_owned(process):
         time.sleep(0.05)
     signal_group(process.pid, signal.SIGKILL)
     process.wait(timeout=10)
-    deadline = time.monotonic() + 10
-    while group_alive(process.pid) and time.monotonic() < deadline:
-        time.sleep(0.05)
     if group_alive(process.pid):
         raise RuntimeError("Owned process group did not exit; raw files remain incomplete")
     PROCESSES.pop(process.pid, None)
@@ -92,14 +199,22 @@ def stop_owned(process):
 
 
 def start_owned(command, **kwargs):
-    global STARTING
-    # Signal handlers defer raising until the child has a cleanup owner.
+    global STARTING, SUPERVISOR_SERIAL
     STARTING = True
     try:
+        metadata = {"command": command}
+        if "sudo" in command or "strace" in command:
+            SUPERVISOR_SERIAL += 1
+            receipt = OUT / f"supervisor-{os.getpid()}-{SUPERVISOR_SERIAL}.json"
+            metadata["supervisor"] = str(receipt)
+            if "sudo" not in command:
+                # Syscall tracing still runs as the runner user, not the root supervisor.
+                command = ["sudo", "-n", "-u", "#" + str(os.getuid()), *command]
+            command = ["sudo", "-n", "python3", "-B", str(Path(__file__).resolve()),
+                       "supervise", str(receipt), *command]
         process = subprocess.Popen(command, start_new_session=True, **kwargs)
         PROCESSES[process.pid] = process
-        OWNED[process.pid] = {"pid": process.pid, "start": process_start(process.pid),
-                              "command": command}
+        OWNED[process.pid] = {"pid": process.pid, "start": process_start(process.pid), **metadata}
         save(PROCESS_RECORD, list(OWNED.values()))
     finally:
         STARTING = False
@@ -126,7 +241,6 @@ def capture_output(command, text=False):
 def cancel(signum, _frame):
     global CANCELLED
     CANCELLED = True
-    # Ignore subsequent signals while finally blocks stop and reap owned processes.
     signal.signal(signal.SIGINT, signal.SIG_IGN)
     signal.signal(signal.SIGTERM, signal.SIG_IGN)
     if STARTING:
@@ -194,6 +308,7 @@ def guard_once():
     if (OUT / "invalid.jsonl").exists():
         raise RuntimeError("Isolation invalidated earlier; retain evidence and arrange a new run")
 
+
 def audit_run_history():
     """Catch short workflows that started and ended between live API snapshots."""
     repository = os.environ["GITHUB_REPOSITORY"]
@@ -232,14 +347,12 @@ def audit_run_history():
                    ",".join(str(run_id) for run_id in foreign))
 
 
-
 def monitor_actions():
     try:
         while not (OUT / "stop-monitor").exists():
             try:
                 guard_once()
             except Exception:
-                # Once invalid, retain API history until explicit workflow cleanup.
                 pass
             for _ in range(30):
                 if (OUT / "stop-monitor").exists():
@@ -321,36 +434,85 @@ def verify_source(label):
 
 
 def resources(label, stop, ready):
-    """Capture raw 100ms host/child I/O and process identity for independent attribution."""
+    """Required host and live benchmark fields fail closed; external details are optional."""
+    targets = {}
     with (OUT / (label + "-resources.jsonl")).open("w") as output:
         while True:
             final_sample = stop.is_set()
-            row = {"monotonic_ns": time.monotonic_ns(), "unix_ns": time.time_ns()}
-            for name in ("stat", "loadavg", "meminfo", "diskstats"):
-                row[name] = Path("/proc", name).read_text()
-            row["pressure"] = {}
-            for name in ("cpu", "memory", "io"):
+            row = {"monotonic_ns": time.monotonic_ns(), "unix_ns": time.time_ns(),
+                   "errors": [], "target_identities": [], "processes": [], "pressure": {}}
+
+            def read_field(path, destination, name, required):
                 try:
-                    row["pressure"][name] = Path("/proc/pressure", name).read_text()
+                    destination[name] = path.read_text()
+                    if required and not destination[name].strip():
+                        row["errors"].append({"path": str(path), "error": "Empty required field",
+                                              "required": True})
                 except OSError as error:
-                    row["pressure"][name] = repr(error)
-            row["processes"] = []
+                    row["errors"].append({"path": str(path), "error": repr(error),
+                                          "required": required})
+
+            for name in HOST_REQUIRED:
+                read_field(Path("/proc", name), row, name, True)
+            for name in PRESSURE_REQUIRED:
+                read_field(Path("/proc/pressure", name), row["pressure"], name, True)
             for entry in Path("/proc").iterdir():
                 if not entry.name.isdigit():
                     continue
-                process = {"pid": int(entry.name)}
+                pid = int(entry.name)
+                process = {"pid": pid}
+                local_errors = []
+                for name in PROCESS_REQUIRED:
+                    try:
+                        raw = (entry / name).read_bytes()
+                        process[name] = raw.replace(b"\0", b" ").decode(errors="replace")
+                        if name == "cmdline":
+                            process["argv"] = [os.fsdecode(arg) for arg in raw.split(b"\0") if arg]
+                    except OSError as error:
+                        local_errors.append({"path": str(entry / name), "error": repr(error)})
                 try:
-                    process["stat"] = (entry / "stat").read_text()
-                    process["cmdline"] = (entry / "cmdline").read_bytes().replace(
-                        b"\0", b" ").decode(errors="replace")
-                    for name in ("io", "status"):
-                        try:
-                            process[name] = (entry / name).read_text()
-                        except OSError as error:
-                            process[name] = repr(error)
-                    row["processes"].append(process)
-                except (FileNotFoundError, PermissionError, ProcessLookupError):
-                    continue
+                    process["exe"] = os.readlink(entry / "exe")
+                except OSError as error:
+                    local_errors.append({"path": str(entry / "exe"), "error": repr(error)})
+                fields = process.get("stat", "").rsplit(")", 1)[-1].split()
+                start = fields[19] if len(fields) > 19 else None
+                candidate = (process.get("exe") == str(BINARY) or
+                             process.get("argv", [None])[0:1] == [str(BINARY)] or pid in targets or
+                             process.get("stat", "").split("(", 1)[-1].split(")", 1)[0] == BINARY.name)
+                if candidate:
+                    try:
+                        final_stat = (entry / "stat").read_text().rsplit(")", 1)[1].split()
+                        final_start = final_stat[19]
+                        # A missing initial stat is a required-field failure, not evidence
+                        # that a still-live target disappeared during collection.
+                        reused = start is not None and final_start != start
+                        if pid in targets and final_start != targets[pid]:
+                            reused = True
+                        live = not reused and final_stat[0] != "Z"
+                    except (FileNotFoundError, ProcessLookupError):
+                        live = False
+                    except OSError as error:
+                        live = True
+                        local_errors.append({"path": str(entry / "stat"), "error": repr(error)})
+                    if live:
+                        targets[pid] = start
+                        if process.get("exe") != str(BINARY):
+                            local_errors.append({"path": str(entry / "exe"),
+                                                 "error": "Benchmark executable identity mismatch"})
+                        if not start or any(not process.get(name) for name in PROCESS_REQUIRED):
+                            local_errors.append({"path": str(entry),
+                                                 "error": "Missing required live benchmark field"})
+                        row["target_identities"].append({"pid": pid, "start": start,
+                                                         "exe": process.get("exe")})
+                    process["identity_race"] = not live
+                    required = live
+                else:
+                    required = False
+                for error in local_errors:
+                    row["errors"].append({**error, "required": required, "pid": pid,
+                                          "start": start, "target": candidate,
+                                          "identity_race": process.get("identity_race", False)})
+                row["processes"].append(process)
             output.write(json.dumps(row) + "\n")
             output.flush()
             ready.set()
@@ -484,10 +646,15 @@ def trace_summary(label, trace, windows):
 
 def perf_reports(label, data, windows, perf, failures):
     def analyze(suffix, args):
-        code = run(label + "-" + suffix, ["sudo", "-n", perf, *args], required=False)
-        if code:
-            failures.append(f"{label}-{suffix}: analysis exit {code}")
-        return code
+        name = label + "-" + suffix
+        code = run(name, ["sudo", "-n", perf, *args], required=False)
+        stderr = (OUT / (name + ".stderr")).read_text()
+        unexpected = [line for line in stderr.splitlines() if line.strip() and not any(
+            re.fullmatch(pattern, line) for pattern in ANALYSIS_STDERR_ALLOWLIST)]
+        if code or unexpected:
+            failures.append(f"{name}: analysis exit {code}; unexpected stderr: {unexpected!r}")
+            return code or 1
+        return 0
 
     # Count raw samples independently from human-readable percentages and retain lost records.
     script_name = label + "-all-stacks"
@@ -581,6 +748,15 @@ def verify_resources(label, errors):
             stamps[-1] < command["end_monotonic_ns"] or
             any(b <= a or b - a > 2_000_000_000 for a, b in zip(stamps, stamps[1:]))):
         raise RuntimeError("Resource telemetry does not continuously cover the full pass")
+    required_errors = [error for row in rows for error in row.get("errors", [])
+                       if error["required"]]
+    observed = [identity for row in rows for identity in row.get("target_identities", [])]
+    if required_errors:
+        raise RuntimeError("Required telemetry fields failed: " + repr(required_errors))
+    if not observed:
+        raise RuntimeError("No live benchmark PID/start/executable identity was observed")
+    if any(identity["exe"] != str(BINARY) or not identity["start"] for identity in observed):
+        raise RuntimeError("Invalid target benchmark identity")
 
 
 def collect_profiles():
@@ -723,6 +899,7 @@ def profile():
 
 def finish():
     OUT.mkdir(parents=True, exist_ok=True)
+    (OUT / "artifacts-ready").unlink(missing_ok=True)
     (OUT / "stop-monitor").touch()
     try:
         audit_run_history()
@@ -738,6 +915,11 @@ def finish():
             raise RuntimeError("Profiler still active; retain partial raw files without a manifest")
     if (OUT / "actions-monitor.pid").exists() and not (OUT / "monitor-stopped").exists():
         raise RuntimeError("Monitor still active; raw files are not ready to hash")
+    for receipt in OUT.glob("supervisor-*.json"):
+        if not supervisor_closed({"supervisor": str(receipt)}):
+            raise RuntimeError(f"Owned descendant closure not proven before hashing: {receipt}")
+    # A stale readiness marker must never survive a failed repeat finalization.
+    (OUT / "artifacts-ready").unlink(missing_ok=True)
     for record_path in OUT.glob("owned-processes-*.json"):
         if json.loads(record_path.read_text()):
             raise RuntimeError("Owned processes not reaped; retain partial raw files unhashed")
@@ -750,16 +932,84 @@ def finish():
         result["complete"] = False
         result["failures"].append("Isolation or monitor audit failed")
         save("profile-result.json", result)
-    # Include all raw evidence and logs, but exclude the explicitly named database directories.
-    files = {str(path.relative_to(OUT)): {"size": path.stat().st_size,
-                                        "sha256": digest(path)}
-             for path in OUT.rglob("*") if path.is_file() and
-             not any(part.endswith("-database") for part in path.relative_to(OUT).parts) and
-             path.name != "artifact-manifest.json"}
-    save("artifact-manifest.json", {"head": os.environ.get("GITHUB_SHA"), "files": files})
+    if (OUT / "commands.json").exists():
+        COMMANDS.extend(json.loads((OUT / "commands.json").read_text()))
+    final_errors = []
+    # The allowlist is constructed from the configured CPU passes, never a recursive chmod.
+    for path in RAW_PRIVILEGED:
+        if not path.exists():
+            continue
+        try:
+            if path.is_symlink():
+                raise RuntimeError("Raw diagnostic path is a symlink")
+            code = run("normalize-" + path.name,
+                       ["sudo", "-n", "chmod", "a+r", "--", str(path)], required=False)
+            if code:
+                raise RuntimeError(f"chmod exit {code}")
+        except Exception as error:
+            final_errors.append({"path": str(path), "operation": "normalize",
+                                 "error": repr(error)})
+    # A closed receipt is emitted only after waitpid(-1) proves the subreaper has no children.
+    # Never finalize if a crashed/killed supervisor cannot provide that proof.
+    for receipt in OUT.glob("supervisor-*.json"):
+        if not supervisor_closed({"supervisor": str(receipt)}):
+            raise RuntimeError(f"Unclosed owned descendant supervisor: {receipt}")
+    for record_path in OUT.glob("owned-processes-*.json"):
+        if json.loads(record_path.read_text()):
+            raise RuntimeError("Cleanup incomplete after permission normalization")
+    files = {}
+    readable = []
+    for path in OUT.rglob("*"):
+        relative = path.relative_to(OUT)
+        if (any(part.endswith("-database") for part in relative.parts) or
+                path.name in ("artifact-manifest.json", "artifacts-ready")):
+            continue
+        try:
+            if not path.is_file():
+                continue
+            if path.is_symlink():
+                raise RuntimeError("Evidence symlink is not uploadable")
+            files[str(relative)] = {"size": path.stat().st_size, "sha256": digest(path)}
+            readable.append(path)
+        except (OSError, RuntimeError) as error:
+            entry = {"path": str(relative), "operation": "read/hash", "error": repr(error)}
+            files[str(relative)] = {"error": repr(error)}
+            final_errors.append(entry)
+    for error in final_errors:
+        relative = (str(Path(error["path"]).relative_to(OUT))
+                    if error["operation"] == "normalize" else error["path"])
+        files.setdefault(relative, {}).setdefault("errors", []).append(error)
+    # Upload only a private staging tree containing readable copies. An inaccessible root
+    # file remains on the runner and is represented by an explicit error in the manifest.
+    staging = OUT.with_name(OUT.name + "-upload")
+    staging.mkdir(exist_ok=False)
+    for path in readable:
+        if path.name == "profile-result.json":
+            continue
+        relative = path.relative_to(OUT)
+        try:
+            target = staging / relative
+            target.parent.mkdir(parents=True, exist_ok=True)
+            shutil.copyfile(path, target)
+        except OSError as error:
+            final_errors.append({"path": str(relative), "operation": "stage", "error": repr(error)})
+            files[str(relative)]["upload_error"] = repr(error)
+    if final_errors:
+        result = json.loads(result_path.read_text())
+        result["complete"] = False
+        result["failures"].extend(final_errors)
+        save("profile-result.json", result)
+    files["profile-result.json"] = {"size": result_path.stat().st_size,
+                                     "sha256": digest(result_path)}
+    shutil.copyfile(result_path, staging / "profile-result.json")
+    manifest = {"head": os.environ.get("GITHUB_SHA"), "files": files,
+                "finalization_errors": final_errors,
+                "limits": "Unreadable originals stay on runner; their explicit errors are uploaded"}
+    save("artifact-manifest.json", manifest)
+    shutil.copyfile(OUT / "artifact-manifest.json", staging / "artifact-manifest.json")
     (OUT / "artifacts-ready").touch()
-    if (OUT / "invalid.jsonl").exists():
-        raise RuntimeError("Isolation failed; all measurements are invalid")
+    if final_errors or (OUT / "invalid.jsonl").exists():
+        raise RuntimeError("Diagnostic incomplete; readable partial evidence is ready for upload")
 
 
 def main():
@@ -780,6 +1030,11 @@ def main():
 
 
 if __name__ == "__main__":
+    import sys
+
+    if len(sys.argv) >= 4 and sys.argv[1] == "supervise":
+        # Bypass the collector's signal handlers and finalizers in this root-only helper.
+        raise SystemExit(supervise(sys.argv[2], sys.argv[3:]))
     signal.signal(signal.SIGINT, cancel)
     signal.signal(signal.SIGTERM, cancel)
     try:

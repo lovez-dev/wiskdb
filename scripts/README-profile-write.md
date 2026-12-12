@@ -1,12 +1,30 @@
 # Write-stage diagnostic profiles
 
-Required report failures, malformed output, lost events and zero-sample stages mark
-collection incomplete. Per-stage counts retain a conservative whole-pass lost count;
-lost events are not silently assigned to a successful stage. Raw perf data and stacks
-remain authoritative. Every owned process group is terminated, given a grace period,
-killed if necessary and reaped before finalization. Cancellation retains partial raw
-files and an incomplete result; upload starts only after evidence writers have exited.
-Telemetry startup, worker failures and gaps in full-pass coverage are explicit failures.
+Every perf analysis command retains stdout/stderr. Its stderr allowlist is empty;
+unknown output, nonzero exits, malformed reports, lost events and zero-sample stages
+mark collection incomplete. Per-stage counts retain a conservative whole-pass lost
+count. Raw perf data and stacks remain authoritative.
+
+Privileged commands and syscall-tracing passes run below a dedicated root Linux child
+subreaper. It signals only its own children through PID handles, adopts regrouped
+orphans, and records closure only after waitpid proves no descendants remain. Missing
+closure receipts or unreaped owners prevent
+artifacts-ready and upload. Forced runner termination or SIGKILL can therefore leave
+partial evidence unavailable; the workflow never claims those files are closed.
+
+After cleanup, only the six exact perf data/stat paths configured for the three CPU
+passes are normalized for reading. Hash/read/permission failures are explicit manifest
+entries and make the result incomplete. Readable partial evidence is copied into a
+separate upload tree; inaccessible originals stay on the runner and are not silently
+counted as retained raw data. Disk exhaustion or inability to write the final result
+and manifest prevents readiness. No recursive permission changes are performed.
+
+Required host fields are stat, loadavg, meminfo, diskstats and all three pressure files.
+A live benchmark must be observed by exact executable path plus PID/start identity,
+with stat, command line, io and status. Required read failures and coverage gaps make
+the pass incomplete. PID disappearance/reuse/zombie races are recorded explicitly;
+external-process permission/transience errors remain optional structured evidence.
+Short-lived external activity between snapshots cannot be excluded.
 WAL/VLog directories are classified separately from files, including directory fsync.
 
 This branch-scoped workflow profiles the production source at
@@ -65,11 +83,14 @@ overhead; it cannot be compared directly to untraced formal benchmark times. Fin
 verification and close share a region because production benchmark operations remain
 unchanged apart from stage markers.
 
-100ms telemetry retains `/proc/stat`, memory Dirty/Writeback counters, disk stats,
-CPU/memory/I/O pressure, all visible process identities, per-process I/O and affinity
-status. Preserve observed external processes and CPU steal when interpreting results.
-Sampling overhead, finite sample sizes, tracing slowdown and the VM environment limit
-causal conclusions about storage hardware or blocked I/O.
+Telemetry targets 100ms intervals and records actual timestamps; collection overhead
+can lengthen them. Required host data includes memory Dirty/Writeback counters, disk
+stats and CPU/memory/I/O pressure. All visible process identities are retained with
+structured optional errors for external per-process details. Live target benchmark
+I/O and affinity status are required. Preserve observed external processes and CPU
+steal; snapshots cannot rule out short-lived activity between observations. Sampling
+overhead, finite sample sizes, tracing slowdown and the VM environment limit causal
+conclusions about storage hardware or blocked I/O.
 
 Artifacts retain the exact executable, diagnostic inputs, build/self-test logs, full API
 records, raw perf/strace data, stdout/stderr, identities and SHA256 manifest. Database
