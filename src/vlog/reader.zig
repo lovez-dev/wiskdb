@@ -483,6 +483,10 @@ pub const Reader = struct {
         try cursor.page.?.copyRangeInto(start, scratch[0..prefix_len]);
         cursor.clear();
         var next = cache.acquireCheckedVlogPage(key, size);
+        // Neighbor reuse participates in the same per-Reader admission signal
+        // as ordinary page lookups; releasing the first pin is not a cache hit.
+        _ = self.page_lookups.fetchAdd(1, .monotonic);
+        if (next != null) _ = self.page_hits.fetchAdd(1, .monotonic);
         if (next == null) {
             if (self.page_disabled.load(.monotonic) and !sequential) return .ineligible;
             // Match ordinary page admission: injected failures apply to the
@@ -3576,6 +3580,8 @@ test "reader scan crossing: header key value and footer use one retained neighbo
         try std.testing.expectEqual(@as(u64, size), cursor.page_offset);
         try std.testing.expectEqual(@as(usize, 0), cursor.page.?.testValidationChecks());
         try std.testing.expectEqual(@as(usize, size + size / 64), cache.stats().bytes);
+        try std.testing.expectEqual(@as(usize, 1), holder.data.page_lookups.load(.monotonic));
+        try std.testing.expectEqual(@as(usize, 0), holder.data.page_hits.load(.monotonic));
         try std.testing.expectEqualStrings("neighbor", try holder.data.readScanValueTo(
             size + 256,
             "next",
@@ -3598,6 +3604,49 @@ test "reader scan crossing: header key value and footer use one retained neighbo
         );
         try std.testing.expectEqualSlices(u8, record_value, point);
     }
+}
+
+test "reader scan crossing: resident neighbor counts one lookup and one hit" {
+    const a = std.testing.allocator;
+    const io = Io{ .backend = std.testing.io };
+    const size = 8192;
+    const start = size - 16;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const file = try tmp.dir.createFile(io.backend, "000085.vlog", .{ .read = true });
+    defer file.close(io.backend);
+    var bytes: [2 * size]u8 = @splat(0);
+    crossPageTestFrame(&bytes, start, "key", "value");
+    try disk.pwriteAll(file, io, &bytes, 0);
+    const holder = try Reader.open(a, tmp.dir, io, 85);
+    defer holder.release();
+    holder.data.checked_page_bytes = size;
+    holder.data.read_ahead_extent = bytes.len;
+    var cache = BlockCache.init(a, io, 3 * (size + size / 64));
+    defer cache.deinit();
+    var cursor: ScanPageCursor = .{};
+    defer cursor.clear();
+    cursor.retain(&cache, 85, 0, try cache.loadVlogPageSized(.{
+        .file_id = 85,
+        .offset = Reader.page_namespace,
+    }, file, io, size));
+    var next = try cache.loadVlogPageSized(.{
+        .file_id = 85,
+        .offset = Reader.page_namespace | size,
+    }, file, io, size);
+    next.release();
+    var output: [5]u8 = undefined;
+    try std.testing.expectEqualStrings("value", try holder.data.readScanValueTo(
+        start,
+        "key",
+        5,
+        .{ .buffer = &output },
+        &cache,
+        8192,
+        &cursor,
+    ));
+    try std.testing.expectEqual(@as(usize, 1), holder.data.page_lookups.load(.monotonic));
+    try std.testing.expectEqual(@as(usize, 1), holder.data.page_hits.load(.monotonic));
 }
 
 test "reader scan crossing: corruption identity and output failure clear the cursor" {
