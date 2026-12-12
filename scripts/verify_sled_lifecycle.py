@@ -8,6 +8,8 @@ import platform
 import subprocess
 import tempfile
 
+from benchmark import expected_rows
+
 
 def main():
     root = Path(__file__).resolve().parents[1]
@@ -37,6 +39,7 @@ def main():
     assert identity["sha"] == identity["expected_sha"]
     assert not identity["status"], identity["status"]
     phases = ["fillseq", "readrandom", "readmissing", "scan100", "update", "delete", "writebatch"]
+    expected = expected_rows(4096, 4096)
     for repetition in range(4):
         with tempfile.TemporaryDirectory(prefix="sled-lifecycle-", dir=output) as directory:
             command = [str(executable), "sled", str(Path(directory) / "db"), "4096", "4096", "sync"]
@@ -54,7 +57,11 @@ def main():
             assert completed.returncode == 0, evidence
             measurements = [json.loads(line) for line in completed.stdout.splitlines()]
             assert [row["workload"] for row in measurements] == phases, measurements
-            assert all(row["engine"] == "sled" and row["operations"] > 0 for row in measurements)
+            for row in measurements:
+                expected_row = expected[row["workload"]]
+                assert row["engine"] == "sled", row
+                assert row["operations"] == expected_row["operations"], row
+                assert row["checksum"] == expected_row["checksum"], row
             print(f"sled lifecycle repetition {repetition + 1}/4: all seven phases and reopen checks passed")
     (output / "result.json").write_text(json.dumps({"repetitions": 4, "passed": True}) + "\n")
 
