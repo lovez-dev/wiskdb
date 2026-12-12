@@ -22,10 +22,15 @@ const Entry = struct {
     data: []u8,
     allocation: []u8,
     data_allocator: std.mem.Allocator,
-    refs: usize = 0,
+    // New pins require the shard mutex. A release publishes the end of data
+    // access; removal holds the mutex and observes zero with acquire ordering.
+    // This prevents resurrection after detachment while releases stay lock-free.
+    refs: std.atomic.Value(usize) = .init(0),
     lru: std.DoublyLinkedList.Node = .{},
 };
 
+/// Owns one pin. Transfer between threads requires caller synchronization;
+/// copying a handle does not acquire another pin. Release each pin exactly once.
 pub const Handle = struct {
     cache: *Shard,
     entry: *Entry,
@@ -35,9 +40,10 @@ pub const Handle = struct {
     }
 
     pub fn release(self: *Handle) void {
-        var guard = self.cache.release_profile.lock(&self.cache.mutex, self.cache.io);
-        self.entry.refs -= 1;
-        guard.unlock();
+        const previous = self.entry.refs.fetchSub(1, .release);
+        // The last decrement permits immediate reclamation by another thread.
+        // Never touch the entry (or its cache) after publishing it.
+        std.debug.assert(previous > 0);
         self.* = undefined;
     }
 };
@@ -69,10 +75,13 @@ pub const Shard = struct {
         };
     }
 
+    /// All concurrent calls must have finished and all handles must be released.
+    /// The cache owns every entry until removal or this final destruction.
     pub fn deinit(self: *Shard) void {
         self.mutex.lockUncancelable(self.io);
         var it = self.map.valueIterator();
         while (it.next()) |entry| {
+            std.debug.assert(entry.*.refs.load(.acquire) == 0);
             entry.*.data_allocator.free(entry.*.allocation);
             self.allocator.destroy(entry.*);
         }
@@ -91,7 +100,7 @@ pub const Shard = struct {
     fn acquireLocked(self: *Shard, key: Key) ?Handle {
         if (self.map.get(key)) |entry| {
             self.hits += 1;
-            entry.refs += 1;
+            _ = entry.refs.fetchAdd(1, .monotonic);
             self.lru.remove(&entry.lru);
             self.lru.prepend(&entry.lru);
             return .{ .cache = self, .entry = entry };
@@ -122,7 +131,7 @@ pub const Shard = struct {
             .data = owned.data,
             .allocation = owned.allocation,
             .data_allocator = owned.allocator,
-            .refs = 1,
+            .refs = .init(1),
         };
         var published = false;
         // Registered before the guard: failures and duplicate losers free
@@ -138,7 +147,7 @@ pub const Shard = struct {
         var guard = self.insert_profile.lock(&self.mutex, self.io);
         defer guard.unlock();
         if (self.map.get(key)) |entry| {
-            entry.refs += 1;
+            _ = entry.refs.fetchAdd(1, .monotonic);
             return .{ .cache = self, .entry = entry };
         }
         const previous_capacity = self.map.capacity();
@@ -157,7 +166,7 @@ pub const Shard = struct {
             var victim: ?*Entry = null;
             while (true) : (node = node.prev orelse break) {
                 const entry: *Entry = @fieldParentPtr("lru", node);
-                if (entry.refs == 0) {
+                if (entry.refs.load(.acquire) == 0) {
                     victim = entry;
                     break;
                 }
@@ -218,7 +227,7 @@ pub const Shard = struct {
         while (node) |current| {
             node = current.next;
             const entry: *Entry = @fieldParentPtr("lru", current);
-            if (entry.key.file_id != file_id or entry.refs != 0) {
+            if (entry.key.file_id != file_id or entry.refs.load(.acquire) != 0) {
                 continue;
             }
             self.lru.remove(current);
@@ -228,6 +237,112 @@ pub const Shard = struct {
         }
     }
 };
+
+test "block cache: last pin release needs no shard lock before immediate invalidation" {
+    var cache = Shard.init(std.testing.allocator, .{ .backend = std.testing.io }, 4);
+    defer cache.deinit();
+    var handle = try cache.insertCopy(.{ .file_id = 1, .offset = 0 }, "data");
+
+    {
+        cache.mutex.lockUncancelable(cache.io);
+        defer cache.mutex.unlock(cache.io);
+        try std.testing.expectEqualStrings("data", handle.bytes());
+        handle.release();
+    }
+    cache.invalidateFile(1);
+    try std.testing.expectEqual(@as(usize, 0), cache.stats().bytes);
+    try std.testing.expect(cache.acquire(.{ .file_id = 1, .offset = 0 }) == null);
+}
+
+test "block cache: concurrent pins survive acquire duplicate insert eviction and invalidation" {
+    const Context = struct {
+        cache: *Shard,
+        start: *std.atomic.Value(bool),
+        id: usize,
+        failure: ?anyerror = null,
+
+        fn run(self: *@This()) void {
+            while (!self.start.load(.acquire)) std.atomic.spinLoopHint();
+            self.exercise() catch |err| {
+                self.failure = err;
+            };
+        }
+
+        fn exercise(self: *@This()) !void {
+            for (0..2048) |i| {
+                const offset = (i + self.id) % 16;
+                const key = Key{ .file_id = 7, .offset = offset };
+                const bytes: [64]u8 = @splat(@as(u8, @intCast(offset)));
+                if (self.id < 4) {
+                    // Both publication and duplicate insertion race with the last
+                    // release, invalidation and eviction of this shared key set.
+                    var handle = self.cache.acquire(key) orelse
+                        try self.cache.insertCopy(key, &bytes);
+                    defer handle.release();
+                    var duplicate = try self.cache.insertCopy(key, &bytes);
+                    defer duplicate.release();
+                    try std.testing.expectEqual(handle.entry, duplicate.entry);
+                    try std.testing.expectEqualSlices(u8, &bytes, handle.bytes());
+                    self.cache.invalidateFile(7);
+                    try std.testing.expectEqualSlices(u8, &bytes, duplicate.bytes());
+                } else {
+                    self.cache.invalidateFile(7);
+                    var pressure = try self.cache.insertCopy(
+                        .{ .file_id = 8, .offset = i % 32 },
+                        &bytes,
+                    );
+                    pressure.release();
+                    self.cache.invalidateFile(8);
+                }
+                var held = self.cache.acquire(.{ .file_id = 100, .offset = 0 }).?;
+                try std.testing.expectEqualStrings("held", held.bytes());
+                held.release();
+            }
+        }
+    };
+    var cache = Shard.init(std.testing.allocator, .{ .backend = std.testing.io }, 128);
+    defer cache.deinit();
+    var pinned = try cache.insertCopy(.{ .file_id = 100, .offset = 0 }, "held");
+    var pin_live = true;
+    defer if (pin_live) pinned.release();
+
+    // Establish over-budget eviction independently of thread scheduling.
+    for (0..2) |offset| {
+        const bytes: [64]u8 = @splat(0);
+        var seeded = try cache.insertCopy(.{ .file_id = 8, .offset = offset }, &bytes);
+        seeded.release();
+    }
+    cache.invalidateFile(8);
+    var start = std.atomic.Value(bool).init(false);
+    var contexts: [6]Context = undefined;
+    var threads: [6]std.Thread = undefined;
+    var started: usize = 0;
+    {
+        defer {
+            start.store(true, .release);
+            for (threads[0..started]) |thread| thread.join();
+        }
+        for (&contexts, 0..) |*ctx, i| {
+            ctx.* = .{ .cache = &cache, .start = &start, .id = i };
+            threads[i] = try std.Thread.spawn(.{}, Context.run, .{ctx});
+            started += 1;
+        }
+    }
+    for (contexts) |ctx| {
+        if (ctx.failure) |err| return err;
+    }
+    try std.testing.expectEqualStrings("held", pinned.bytes());
+    try std.testing.expect(cache.stats().evictions > 0);
+    cache.invalidateFile(7);
+    cache.invalidateFile(8);
+    try std.testing.expectEqual(@as(usize, 4), cache.stats().bytes);
+    try std.testing.expectEqual(@as(usize, 1), cache.map.count());
+    pinned.release();
+    pin_live = false;
+    cache.invalidateFile(100);
+    try std.testing.expectEqual(@as(usize, 0), cache.stats().bytes);
+    try std.testing.expectEqual(@as(usize, 0), cache.map.count());
+}
 
 test "block cache: sustained churn retains empty index buckets and pinned ownership" {
     for ([_]usize{ 64, 100 }) |live| {
@@ -383,6 +498,7 @@ pub const BlockCache = struct {
         return self.shards[self.shardIndex(key)].insertOwned(key, owned);
     }
 
+    /// Finish concurrent calls and release every handle before destruction.
     pub fn deinit(self: *BlockCache) void {
         for (self.shards[0..self.shard_count]) |*shard| {
             shard.deinit();
@@ -424,6 +540,7 @@ pub const BlockCache = struct {
     pub const Profiles = struct {
         lookup: lp.Stats = .{},
         insert: lp.Stats = .{},
+        /// Compatibility field: releasing a pin takes no lock, so these stay zero.
         release: lp.Stats = .{},
     };
 
@@ -654,7 +771,7 @@ test "sharded cache: exact total budget routing invalidation and aggregated prof
     const profiles = cache.profiles();
     try std.testing.expectEqual(@as(u64, 4), profiles.lookup.acquisitions);
     try std.testing.expectEqual(@as(u64, 4), profiles.insert.acquisitions);
-    try std.testing.expectEqual(@as(u64, 8), profiles.release.acquisitions);
+    try std.testing.expectEqual(@as(u64, 0), profiles.release.acquisitions);
     cache.invalidateFile(7);
 
     try std.testing.expectEqual(@as(usize, 0), cache.stats().bytes);
@@ -934,7 +1051,7 @@ test "block cache: concurrent duplicate insertions share one immutable entry" {
         try std.testing.expectEqual(contexts[0].handle.?.entry, ctx.handle.?.entry);
         try std.testing.expectEqualStrings("abcd", ctx.handle.?.bytes());
     }
-    try std.testing.expectEqual(@as(usize, 8), contexts[0].handle.?.entry.refs);
+    try std.testing.expectEqual(@as(usize, 8), contexts[0].handle.?.entry.refs.load(.acquire));
     // All holders remain valid while a different inserted block exceeds budget.
 
     var other = try cache.insertCopy(.{ .file_id = 8, .offset = 0 }, "efgh");

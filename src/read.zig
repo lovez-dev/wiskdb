@@ -397,10 +397,8 @@ test "read lock profiles: opt in counters match point lookup paths" {
             u64,
             if (enabled) 1 else 0,
         ), stats.block_insert.acquisitions);
-        try std.testing.expectEqual(@as(
-            u64,
-            if (enabled) 2 else 0,
-        ), stats.block_release.acquisitions);
+        // Releasing a block pin uses an atomic decrement, without a shard lock.
+        try std.testing.expectEqual(@as(u64, 0), stats.block_release.acquisitions);
         try std.testing.expectEqualDeep(stats, db.readLockStats());
     }
 }
