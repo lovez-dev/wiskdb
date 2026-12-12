@@ -56,6 +56,17 @@ pub const Writer = struct {
 
     pub const Record = struct { seq: u64, key: []const u8, value: []const u8 };
 
+    /// Reuse the precomputed payload CRC for 4 KiB records and streaming-sized values.
+    /// Other buffered records are cheaper to checksum in one direct scan.
+    inline fn recordCrc(key: []const u8, value: []const u8, value_crc: ?u32) u32 {
+        if (value_crc) |checksum| {
+            if (value.len == 4096 or value.len >= 8192) {
+                return crc.combine(crc.crc32(key), checksum, value.len);
+            }
+        }
+        return entry.entryCrc(key, value);
+    }
+
     /// Returns false without writing when this group needs the normal rotation path.
     pub fn appendGroup(
         self: *Writer,
@@ -149,7 +160,10 @@ pub const Writer = struct {
             );
             @memcpy(record[entry.header_len..key_end], key);
             @memcpy(record[key_end..value_end], value);
-            coding.putU32(record[value_end..][0..entry.crc_len], entry.entryCrc(key, value));
+            coding.putU32(
+                record[value_end..][0..entry.crc_len],
+                recordCrc(key, value, value_crc),
+            );
             @memset(record[value_end + entry.crc_len .. total], 0);
             self.content_dirty = true;
             try disk.pwriteAll(self.file, io, record[0..total], self.size);
@@ -169,12 +183,9 @@ pub const Writer = struct {
         pos += value.len;
 
         var crc_buf: [entry.crc_len]u8 = undefined;
-        // Combining has a fixed cost; the small-record path remains a direct
-        // scan. The optional checksum comes from the WAL's existing value CRC.
-        const checksum = if (value.len >= 8192 and value_crc != null)
-            crc.combine(crc.crc32(key), value_crc.?, value.len)
-        else
-            entry.entryCrc(key, value);
+        // Keep buffered and streaming paths on the same checksum selection; a
+        // supplied checksum must describe these unchanged value bytes.
+        const checksum = recordCrc(key, value, value_crc);
         coding.putU32(&crc_buf, checksum);
         try disk.pwriteAll(self.file, io, &crc_buf, pos);
         pos += entry.crc_len;
@@ -294,7 +305,9 @@ test "writer: reused value checksums preserve entry bytes across size boundaries
     const key = "binary\x00key";
     const small_limit = 8192 - entry.header_len - entry.crc_len - key.len;
 
-    for ([_]usize{ 0, small_limit, small_limit + 1, 8191, 8192, 8193, 65537 }, 0..) |len, i| {
+    for ([_]usize{
+        0, small_limit, small_limit + 1, 4096, 4097, 8191, 8192, 8193, 65537,
+    }, 0..) |len, i| {
         const payload = value[0..len];
         const expected = try plain.append(
             io,
@@ -337,6 +350,41 @@ test "writer: reused value checksums preserve entry bytes across size boundaries
         try disk.preadAll(reused_file, io, after, actual.offset);
         try std.testing.expectEqualSlices(u8, before, after);
     }
+
+    const long_key: [4096]u8 = @splat('k');
+    const stream_payload = value[0..4096];
+    const stream_size = entry.entryTotal(@intCast(long_key.len), @intCast(stream_payload.len));
+    try std.testing.expect(stream_size > 8192);
+    const stream_plain = try plain.append(io, 100, 4567, &long_key, stream_payload, null);
+    const stream_reused = try reused.append(
+        io,
+        100,
+        4567,
+        &long_key,
+        stream_payload,
+        crc.crc32(stream_payload),
+    );
+    try std.testing.expectEqual(stream_plain.offset, stream_reused.offset);
+    const stream_before = try allocator.alloc(u8, @intCast(stream_size));
+    defer allocator.free(stream_before);
+    const stream_after = try allocator.alloc(u8, @intCast(stream_size));
+    defer allocator.free(stream_after);
+    var stream_name: [32]u8 = undefined;
+    const stream_plain_file = try tmp.dir.openFile(std.testing.io, try std.fmt.bufPrint(
+        &stream_name,
+        "{d:0>6}.vlog",
+        .{stream_plain.file_id},
+    ), .{});
+    defer stream_plain_file.close(std.testing.io);
+    try disk.preadAll(stream_plain_file, io, stream_before, stream_plain.offset);
+    const stream_reused_file = try tmp.dir.openFile(std.testing.io, try std.fmt.bufPrint(
+        &stream_name,
+        "{d:0>6}.vlog",
+        .{stream_reused.file_id},
+    ), .{});
+    defer stream_reused_file.close(std.testing.io);
+    try disk.preadAll(stream_reused_file, io, stream_after, stream_reused.offset);
+    try std.testing.expectEqualSlices(u8, stream_before, stream_after);
     try std.testing.expect(plain.file_id > 101);
     try std.testing.expectEqual(plain.file_id - 101, reused.file_id - 201);
 }
