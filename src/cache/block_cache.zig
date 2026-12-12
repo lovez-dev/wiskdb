@@ -1292,22 +1292,17 @@ test "block cache direct VLog load: disk validation precedes duplicate winner se
     try std.testing.expectEqual(winner.pin, duplicate.pin);
     duplicate.release();
     faults.read.arm(file.handle, 0);
-    try std.testing.expectError(error.InputOutput,
-        cache.loadVerifiedVlogRecord(key, file, io, "key", 5));
+    try std.testing.expectError(error.InputOutput, cache.loadVerifiedVlogRecord(key, file, io, "key", 5));
     faults.read.disarm();
     try disk.pwriteAll(file, io, "!", vlog_format.header_len + 3);
-    try std.testing.expectError(error.VLogCorrupted,
-        cache.loadVerifiedVlogRecord(key, file, io, "key", 5));
+    try std.testing.expectError(error.VLogCorrupted, cache.loadVerifiedVlogRecord(key, file, io, "key", 5));
     try disk.pwriteAll(file, io, record, 0);
     try file.setLength(io.backend, record.len - 1);
-    try std.testing.expectError(error.VLogCorrupted,
-        cache.loadVerifiedVlogRecord(key, file, io, "key", 5));
+    try std.testing.expectError(error.VLogCorrupted, cache.loadVerifiedVlogRecord(key, file, io, "key", 5));
     try file.setLength(io.backend, record.len);
     try disk.pwriteAll(file, io, record, 0);
-    try std.testing.expectError(error.VLogCorrupted,
-        cache.loadVerifiedVlogRecord(key, file, io, "bad", 5));
-    try std.testing.expectError(error.VLogCorrupted,
-        cache.loadVerifiedVlogRecord(key, file, io, "key", 4));
+    try std.testing.expectError(error.VLogCorrupted, cache.loadVerifiedVlogRecord(key, file, io, "bad", 5));
+    try std.testing.expectError(error.VLogCorrupted, cache.loadVerifiedVlogRecord(key, file, io, "key", 4));
     try std.testing.expectEqual(@as(usize, record.len), cache.stats().bytes);
 
     var other_storage: [128]u8 = undefined;
@@ -1316,8 +1311,7 @@ test "block cache direct VLog load: disk validation precedes duplicate winner se
     const second = Key{ .file_id = 11, .offset = 0 };
     var mismatched = try cache.insertVerifiedVlogCopy(second, other);
     mismatched.release();
-    try std.testing.expectError(error.VLogCorrupted,
-        cache.loadVerifiedVlogRecord(second, file, io, "key", 5));
+    try std.testing.expectError(error.VLogCorrupted, cache.loadVerifiedVlogRecord(second, file, io, "key", 5));
     cache.invalidateFile(11);
     try std.testing.expect(cache.acquireVlog(second, null) == null);
 }
@@ -1353,6 +1347,120 @@ test "block cache direct VLog load: budget and allocation failures never retain 
     defer too_small.deinit();
     try std.testing.expect((try too_small.loadVerifiedVlogRecord(key, file, io, "key", 5)) == null);
     try std.testing.expect(!failing.has_induced_failure);
+}
+
+test "block cache direct VLog load: concurrent duplicate admissions retain one immutable record" {
+    const Context = struct {
+        cache: *BlockCache,
+        file: disk.File,
+        io: Io,
+        start: *std.atomic.Value(bool),
+        failure: ?anyerror = null,
+
+        fn run(self: *@This()) void {
+            while (!self.start.load(.acquire)) std.atomic.spinLoopHint();
+            self.exercise() catch |err| {
+                self.failure = err;
+            };
+        }
+
+        fn exercise(self: *@This()) !void {
+            for (0..32) |_| {
+                var held = (try self.cache.loadVerifiedVlogRecord(
+                    .{ .file_id = 10, .offset = 0 },
+                    self.file,
+                    self.io,
+                    "key",
+                    5,
+                )).?;
+                defer held.release();
+                try std.testing.expectEqualStrings("value", held.value());
+                try std.testing.expectEqual(@as(u64, 7), held.header().seq);
+            }
+        }
+    };
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const io = Io{ .backend = std.testing.io };
+    const file = try tmp.dir.createFile(io.backend, "record", .{ .read = true });
+    defer file.close(io.backend);
+    var storage: [128]u8 = undefined;
+    const record = testVlogRecord(7, "key", "value", &storage);
+    try disk.pwriteAll(file, io, record, 0);
+    var cache = BlockCache.init(std.testing.allocator, io, 1024);
+    defer cache.deinit();
+    var start = std.atomic.Value(bool).init(false);
+    var contexts: [4]Context = undefined;
+    var threads: [4]std.Thread = undefined;
+    var started: usize = 0;
+    {
+        defer {
+            start.store(true, .release);
+            for (threads[0..started]) |thread| thread.join();
+        }
+        for (&contexts, 0..) |*context, i| {
+            context.* = .{ .cache = &cache, .file = file, .io = io, .start = &start };
+            threads[i] = try std.Thread.spawn(.{}, Context.run, .{context});
+            started += 1;
+        }
+    }
+    for (contexts[0..started]) |context| {
+        if (context.failure) |err| return err;
+    }
+    try std.testing.expectEqual(@as(usize, record.len), cache.stats().bytes);
+    cache.invalidateFile(10);
+    try std.testing.expectEqual(@as(usize, 0), cache.stats().bytes);
+}
+
+test "block cache direct VLog load: partial positional reads complete before publication" {
+    const Source = struct {
+        bytes: []const u8,
+        calls: usize = 0,
+
+        fn read(
+            context: ?*anyopaque,
+            _: disk.File,
+            buffers: []const []u8,
+            offset: u64,
+        ) Io.file.ReadPositionalError!usize {
+            const self: *@This() = @ptrCast(@alignCast(context.?));
+            self.calls += 1;
+            if (offset >= self.bytes.len) return 0;
+            const position: usize = @intCast(offset);
+            var copied: usize = 0;
+            const available = @min(@as(usize, 3), self.bytes.len - position);
+            for (buffers) |buffer| {
+                const count = @min(buffer.len, available - copied);
+                @memcpy(buffer[0..count], self.bytes[position + copied ..][0..count]);
+                copied += count;
+                if (copied == available) break;
+            }
+            return copied;
+        }
+    };
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const file = try tmp.dir.createFile(std.testing.io, "record", .{ .read = true });
+    defer file.close(std.testing.io);
+    var storage: [128]u8 = undefined;
+    const record = testVlogRecord(1, "key", "value", &storage);
+    var source = Source{ .bytes = record };
+    var vtable = std.testing.io.vtable.*;
+    vtable.fileReadPositional = Source.read;
+    const io = Io{ .backend = .{ .userdata = &source, .vtable = &vtable } };
+    // Cache synchronization keeps its ordinary backend; only the file read is synthetic.
+    var cache = BlockCache.init(std.testing.allocator, .{ .backend = std.testing.io }, 1024);
+    defer cache.deinit();
+    const key = Key{ .file_id = 10, .offset = 0 };
+    var held = (try cache.loadVerifiedVlogRecord(key, file, io, "key", 5)).?;
+    try std.testing.expectEqualStrings("value", held.value());
+    held.release();
+    try std.testing.expect(source.calls > 1);
+    cache.invalidateFile(10);
+    source.bytes = record[0 .. record.len - 1];
+    try std.testing.expectError(error.VLogCorrupted, cache.loadVerifiedVlogRecord(key, file, io, "key", 5));
+    try std.testing.expect(cache.acquireVlog(key, null) == null);
+    try std.testing.expectEqual(@as(usize, 0), cache.stats().bytes);
 }
 
 test "block cache verified: malformed admission precedes allocation and OOM cleans up" {

@@ -1277,7 +1277,12 @@ test "reader direct record: output ownership and failed admission preserve exact
     var cache = BlockCache.init(a, io, 1024);
     defer cache.deinit();
     const output = try holder.data.readValueTo(
-        pointer.offset, "key", 5, .{ .allocator = a }, &cache, 8192,
+        pointer.offset,
+        "key",
+        5,
+        .{ .allocator = a },
+        &cache,
+        8192,
     );
     defer a.free(output);
     var cached = cache.acquireVlog(key, null).?;
@@ -1290,7 +1295,12 @@ test "reader direct record: output ownership and failed admission preserve exact
     // An output allocation failure must release the newly admitted record pin.
     var output_oom = std.testing.FailingAllocator.init(a, .{ .fail_index = 0 });
     try std.testing.expectError(error.OutOfMemory, holder.data.readValueTo(
-        pointer.offset, "key", 5, .{ .allocator = output_oom.allocator() }, &cache, 8192,
+        pointer.offset,
+        "key",
+        5,
+        .{ .allocator = output_oom.allocator() },
+        &cache,
+        8192,
     ));
     cache.invalidateFile(114);
     try std.testing.expectEqual(@as(usize, 0), cache.stats().bytes);
@@ -1303,20 +1313,35 @@ test "reader direct record: output ownership and failed admission preserve exact
         defer limited.deinit();
         var buffer: [5]u8 = undefined;
         try std.testing.expectEqualStrings("value", try holder.data.readValueTo(
-            pointer.offset, "key", 5, .{ .buffer = &buffer }, &limited, 8192,
+            pointer.offset,
+            "key",
+            5,
+            .{ .buffer = &buffer },
+            &limited,
+            8192,
         ));
         limited.invalidateFile(114);
         try std.testing.expectEqual(@as(usize, 0), limited.stats().bytes);
     }
     faults.read.arm(holder.data.file.handle, 0);
     try std.testing.expectError(error.InputOutput, holder.data.readValueTo(
-        pointer.offset, "key", 5, .{ .allocator = a }, &cache, 8192,
+        pointer.offset,
+        "key",
+        5,
+        .{ .allocator = a },
+        &cache,
+        8192,
     ));
     faults.read.disarm();
     try std.testing.expect(cache.acquireVlog(key, null) == null);
     try writer.file.setLength(io.backend, pointer.offset + entry.header_len + 3);
     try std.testing.expectError(error.VLogCorrupted, holder.data.readValueTo(
-        pointer.offset, "key", 5, .{ .allocator = a }, &cache, 8192,
+        pointer.offset,
+        "key",
+        5,
+        .{ .allocator = a },
+        &cache,
+        8192,
     ));
     try std.testing.expectEqual(@as(usize, 0), cache.stats().bytes);
 }
