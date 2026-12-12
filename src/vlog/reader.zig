@@ -19,6 +19,37 @@ pub const ReadResult = struct {
     value: []const u8,
 };
 
+/// One scan-local pin for an immutable private page. Never copy after use or
+/// share between threads. The owning scan must clear it before releasing its
+/// Reader lease, and before destroying the cache.
+pub const ScanPageCursor = struct {
+    page: ?@import("../cache/block_cache.zig").CheckedVlogPageHandle = null,
+    cache: ?*BlockCache = null,
+    file_id: u64 = 0,
+    page_offset: u64 = 0,
+
+    pub fn clear(self: *ScanPageCursor) void {
+        if (self.page) |*held| held.release();
+        self.* = .{};
+    }
+
+    fn matches(self: *const ScanPageCursor, cache: *BlockCache, file_id: u64, offset: u64) bool {
+        return self.page != null and self.cache == cache and
+            self.file_id == file_id and self.page_offset == offset;
+    }
+
+    fn retain(
+        self: *ScanPageCursor,
+        cache: *BlockCache,
+        file_id: u64,
+        offset: u64,
+        page: @import("../cache/block_cache.zig").CheckedVlogPageHandle,
+    ) void {
+        self.clear();
+        self.* = .{ .page = page, .cache = cache, .file_id = file_id, .page_offset = offset };
+    }
+};
+
 pub const Reader = struct {
     allocator: std.mem.Allocator,
     io: Io,
@@ -78,6 +109,51 @@ pub const Reader = struct {
         cache: ?*BlockCache,
         max_record_bytes: usize,
     ) ![]const u8 {
+        return self.readValueToImpl(
+            offset,
+            expected_key,
+            value_len,
+            target,
+            cache,
+            max_record_bytes,
+            null,
+        );
+    }
+
+    /// Scan-only entry: the caller owns both the Reader lease and cursor lifetime.
+    /// Errors discard the page pin while preserving ordinary result ownership.
+    pub fn readScanValueTo(
+        self: *Reader,
+        offset: u64,
+        expected_key: []const u8,
+        value_len: usize,
+        target: Target,
+        cache: ?*BlockCache,
+        max_record_bytes: usize,
+        cursor: *ScanPageCursor,
+    ) ![]const u8 {
+        errdefer cursor.clear();
+        return self.readValueToImpl(
+            offset,
+            expected_key,
+            value_len,
+            target,
+            cache,
+            max_record_bytes,
+            cursor,
+        );
+    }
+
+    fn readValueToImpl(
+        self: *Reader,
+        offset: u64,
+        expected_key: []const u8,
+        value_len: usize,
+        target: Target,
+        cache: ?*BlockCache,
+        max_record_bytes: usize,
+        cursor: ?*ScanPageCursor,
+    ) ![]const u8 {
         if (offset % entry.entry_align != 0 or offset > std.math.maxInt(u32) or
             expected_key.len > std.math.maxInt(u32) or value_len > std.math.maxInt(u32))
         {
@@ -100,6 +176,10 @@ pub const Reader = struct {
         };
         const cache_enabled = cache != null and max_record_bytes != 0 and
             record_len <= max_record_bytes;
+        // Ineligible requests must not keep an unrelated page pinned.
+        if (!cache_enabled or record_len > 8192) {
+            if (cursor) |scan_page| scan_page.clear();
+        }
         var record_checked = false;
         if (cache_enabled and record_len <= 8192) {
             switch (try self.readValueFromPage(
@@ -108,6 +188,7 @@ pub const Reader = struct {
                 value_len,
                 target,
                 cache.?,
+                cursor,
             )) {
                 .value => |value| return value,
                 .fallback => record_checked = true,
@@ -211,6 +292,7 @@ pub const Reader = struct {
         value_len: usize,
         target: Target,
         cache: *BlockCache,
+        cursor: ?*ScanPageCursor,
     ) !PageResult {
         // Observe crossing records too: their exact-read fallback must not break
         // a real sequential run at a page boundary. Large records never get here.
@@ -224,6 +306,7 @@ pub const Reader = struct {
         if (record_len > page_bytes - start or
             page_offset + page_bytes > self.read_ahead_extent)
         {
+            if (cursor) |scan_page| scan_page.clear();
             return .ineligible;
         }
         const key = @import("../cache/block_cache.zig").Key{
@@ -231,7 +314,19 @@ pub const Reader = struct {
             .offset = page_namespace | page_offset,
         };
         if (!cache.canStore(key, @import("../cache/block_cache.zig").vlog_page_allocation_bytes)) {
+            if (cursor) |scan_page| scan_page.clear();
             return .ineligible;
+        }
+        if (cursor) |scan_page| {
+            if (scan_page.matches(cache, self.file_id, page_offset)) {
+                return .{ .value = try scan_page.page.?.readValue(
+                    start,
+                    expected_key,
+                    value_len,
+                    target,
+                ) };
+            }
+            scan_page.clear();
         }
         var disabled = self.page_disabled.load(.monotonic);
         if (!disabled) {
@@ -252,7 +347,8 @@ pub const Reader = struct {
         // The discriminator identifies the byte layout without interpreting data.
         if (cache.acquireVlog(record_key, key)) |cached| {
             var held = cached;
-            defer held.release();
+            var release_held = true;
+            defer if (release_held) held.release();
             switch (held) {
                 .raw, .verified => return .{
                     .value = try self.copyCachedValue(held, expected_key, value_len, target),
@@ -260,6 +356,10 @@ pub const Reader = struct {
                 .checked_page => |page_handle| {
                     _ = self.page_lookups.fetchAdd(1, .monotonic);
                     _ = self.page_hits.fetchAdd(1, .monotonic);
+                    if (cursor) |scan_page| {
+                        scan_page.retain(cache, self.file_id, page_offset, page_handle);
+                        release_held = false;
+                    }
                     return .{ .value = try page_handle.readValue(
                         start,
                         expected_key,
@@ -296,7 +396,9 @@ pub const Reader = struct {
             try disk.preadAll(self.file, self.io, &.{}, offset);
         }
         var held = cache.loadVlogPage(key, self.file, self.io) catch return .fallback;
-        defer held.release();
+        const retained = cursor != null;
+        if (cursor) |scan_page| scan_page.retain(cache, self.file_id, page_offset, held);
+        defer if (!retained) held.release();
         // Loading is speculative, but corruption of the requested record must
         // propagate. A failed result allocation leaves its validation bit valid.
         return .{ .value = try held.readValue(start, expected_key, value_len, target) };
@@ -642,6 +744,220 @@ pub const Reader = struct {
 
     pub const Holder = refcount.RefCounted(Reader, destroy);
 };
+
+test "reader scan cursor: one private page lookup serves neighboring rows and page switches release" {
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const a = std.testing.allocator;
+    const io = Io{ .backend = std.testing.io };
+    var writer = try @import("writer.zig").Writer.create(tmp.dir, io, 210, 1 << 20);
+    defer writer.close(io);
+    const first = try writer.append(io, 1, 0, "key", "value", null);
+    const second = try writer.append(io, 2, 0, "two", "other", null);
+    const filler: [4096]u8 = @splat(0x51);
+    var next_page: ?u64 = null;
+    for (0..34) |i| {
+        const p = try writer.append(io, i + 3, 0, "pad", &filler, null);
+        if (next_page == null and p.offset >= Reader.page_bytes) next_page = p.offset;
+    }
+    const holder = try Reader.open(a, tmp.dir, io, 210);
+    defer holder.release();
+    var cache = BlockCache.init(a, io, 1 << 20);
+    defer cache.deinit();
+    cache.enableProfiling(true);
+    var cursor: ScanPageCursor = .{};
+    defer cursor.clear();
+    var output: [4096]u8 = undefined;
+
+    _ = try holder.data.readScanValueTo(
+        first.offset,
+        "key",
+        5,
+        .{ .buffer = &output },
+        &cache,
+        8192,
+        &cursor,
+    );
+    const lookups = cache.profiles().lookup.acquisitions;
+    try std.testing.expectEqual(@as(u64, 1), lookups);
+    try std.testing.expect(cursor.page != null);
+    try std.testing.expectEqualStrings("other", try holder.data.readScanValueTo(
+        second.offset,
+        "two",
+        5,
+        .{ .buffer = &output },
+        &cache,
+        8192,
+        &cursor,
+    ));
+    try std.testing.expectEqual(lookups, cache.profiles().lookup.acquisitions);
+    try std.testing.expectEqual(@as(usize, 2), cursor.page.?.testValidationChecks());
+    _ = try holder.data.readScanValueTo(
+        first.offset,
+        "key",
+        5,
+        .{ .buffer = &output },
+        &cache,
+        8192,
+        &cursor,
+    );
+    try std.testing.expectEqual(@as(usize, 2), cursor.page.?.testValidationChecks());
+
+    _ = try holder.data.readScanValueTo(
+        next_page.?,
+        "pad",
+        filler.len,
+        .{ .buffer = &output },
+        &cache,
+        8192,
+        &cursor,
+    );
+    try std.testing.expectEqual(@as(u64, Reader.page_bytes), cursor.page_offset);
+    cache.invalidateFile(210);
+    // Only the current private page remains pinned; the previous page is removable.
+    try std.testing.expectEqual(
+        @as(usize, @import("../cache/block_cache.zig").vlog_page_allocation_bytes),
+        cache.stats().bytes,
+    );
+    cursor.clear();
+    cache.invalidateFile(210);
+    try std.testing.expectEqual(@as(usize, 0), cache.stats().bytes);
+}
+
+test "reader scan cursor: identity corruption output failures and ineligibility discard page pins" {
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const a = std.testing.allocator;
+    const io = Io{ .backend = std.testing.io };
+    var writer = try @import("writer.zig").Writer.create(tmp.dir, io, 211, 1 << 20);
+    defer writer.close(io);
+    const first = try writer.append(io, 1, 0, "key", "value", null);
+    const bad = try writer.append(io, 2, 0, "bad", "broken", null);
+    const filler: [4096]u8 = @splat(0x51);
+    for (0..17) |i| _ = try writer.append(io, i + 3, 0, "pad", &filler, null);
+    try disk.pwriteAll(writer.file, io, &.{0xff}, bad.offset + entry.header_len + 3);
+    const holder = try Reader.open(a, tmp.dir, io, 211);
+    defer holder.release();
+    var cache = BlockCache.init(a, io, 1 << 20);
+    defer cache.deinit();
+    var cursor: ScanPageCursor = .{};
+    defer cursor.clear();
+    var output: [6]u8 = undefined;
+
+    const Case = enum { key, length, corrupt, oom, small, unaligned };
+    for (std.enums.values(Case)) |case| {
+        _ = try holder.data.readScanValueTo(
+            first.offset,
+            "key",
+            5,
+            .{ .buffer = &output },
+            &cache,
+            8192,
+            &cursor,
+        );
+        const expected_error = switch (case) {
+            .oom => error.OutOfMemory,
+            .small => error.BufferTooSmall,
+            else => error.VLogCorrupted,
+        };
+        try std.testing.expectError(expected_error, holder.data.readScanValueTo(
+            switch (case) {
+                .corrupt => bad.offset,
+                .unaligned => 1,
+                else => first.offset,
+            },
+            switch (case) {
+                .key => "who",
+                .corrupt => "bad",
+                else => "key",
+            },
+            switch (case) {
+                .length => 4,
+                .corrupt => 6,
+                else => 5,
+            },
+            switch (case) {
+                .oom => .{ .allocator = std.testing.failing_allocator },
+                .small => .{ .buffer = output[0..4] },
+                else => .{ .buffer = &output },
+            },
+            &cache,
+            8192,
+            &cursor,
+        ));
+        try std.testing.expect(cursor.page == null);
+        cache.invalidateFile(211);
+        try std.testing.expectEqual(@as(usize, 0), cache.stats().bytes);
+    }
+    _ = try holder.data.readScanValueTo(
+        first.offset,
+        "key",
+        5,
+        .{ .buffer = &output },
+        &cache,
+        8192,
+        &cursor,
+    );
+    _ = try holder.data.readScanValueTo(
+        first.offset,
+        "key",
+        5,
+        .{ .buffer = &output },
+        &cache,
+        0,
+        &cursor,
+    );
+    try std.testing.expect(cursor.page == null);
+    cache.invalidateFile(211);
+    try std.testing.expectEqual(@as(usize, 0), cache.stats().bytes);
+}
+
+test "reader scan cursor: raw page hits never retain pins or memoize validation" {
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const a = std.testing.allocator;
+    const io = Io{ .backend = std.testing.io };
+    var writer = try @import("writer.zig").Writer.create(tmp.dir, io, 212, 1 << 20);
+    defer writer.close(io);
+    const first = try writer.append(io, 1, 0, "key", "value", null);
+    const filler: [4096]u8 = @splat(0x51);
+    for (0..17) |i| _ = try writer.append(io, i + 2, 0, "pad", &filler, null);
+    const holder = try Reader.open(a, tmp.dir, io, 212);
+    defer holder.release();
+    var cache = BlockCache.init(a, io, 1 << 20);
+    defer cache.deinit();
+    var page: [Reader.page_bytes]u8 = undefined;
+    try disk.preadAll(writer.file, io, &page, 0);
+    var raw = try cache.insertCopy(.{ .file_id = 212, .offset = Reader.page_namespace }, &page);
+    defer raw.release();
+    var cursor: ScanPageCursor = .{};
+    defer cursor.clear();
+    var output: [5]u8 = undefined;
+    for (0..2) |_| {
+        _ = try holder.data.readScanValueTo(
+            first.offset,
+            "key",
+            5,
+            .{ .buffer = &output },
+            &cache,
+            8192,
+            &cursor,
+        );
+        try std.testing.expect(cursor.page == null);
+    }
+    try std.testing.expectEqual(@as(usize, 2), holder.data.validation_checks.load(.monotonic));
+    @constCast(raw.bytes())[entry.header_len + 3] ^= 1;
+    try std.testing.expectError(error.VLogCorrupted, holder.data.readScanValueTo(
+        first.offset,
+        "key",
+        5,
+        .{ .buffer = &output },
+        &cache,
+        8192,
+        &cursor,
+    ));
+    try std.testing.expect(cursor.page == null);
+}
 
 test "reader checked pages: private page records validate independently and trusted hits bind identity" {
     var tmp = std.testing.tmpDir(.{});
