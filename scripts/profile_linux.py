@@ -51,11 +51,12 @@ for durability, count in [("async", 65536), ("sync", 4096)]:
                            "--kill-after=10s", "840s", "taskset", "-c", str(cpu),
                            str(binary), str(pathlib.Path("tmp/db-" + label).resolve()),
                            str(count), "4096", durability])
+    run(label + "-access", ["sudo", "-n", "chmod", "a+r", str(data)])
     stderr = (output / (label + "-record.stderr")).read_text()
     markers = {}
     for phase, boundary, timestamp in re.findall(
-            r"PROFILE (readrandom|scan100) (start|end) (\d+\.\d+)", stderr):
-        markers.setdefault(phase, {})[boundary] = timestamp
+            r"PROFILE (readrandom|scan100) (start|end) (\d+\.\+?\d+)", stderr):
+        markers.setdefault(phase, {})[boundary] = timestamp.replace("+", "")
     assert len(markers) == 2 and all(len(x) == 2 for x in markers.values()), stderr
     (output / (label + "-windows.json")).write_text(json.dumps(markers, indent=2) + "\n")
     for phase, window in markers.items():
@@ -68,7 +69,6 @@ for durability, count in [("async", 65536), ("sync", 4096)]:
                                                      "--percent-limit", "0.5"])
         run(label + "-" + phase + "-callgraph", common + ["--children", "--call-graph",
                                                          "graph,1,caller", "--percent-limit", "1"])
-    run(label + "-access", ["sudo", "-n", "chmod", "a+r", str(data)])
 
 (output / "README.md").write_text(
     "Diagnostic evidence only; no acceptance or comparative claim.\n"
