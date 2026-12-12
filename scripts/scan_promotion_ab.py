@@ -69,6 +69,7 @@ def main():
         "pairs": 7, "configs": CONFIGS,
     }
     (OUT / "environment.json").write_text(json.dumps(environment, indent=2) + "\n")
+    (OUT / "databases").mkdir(exist_ok=True)
     samples = []
     stop = threading.Event()
     monitor = threading.Thread(target=telemetry, args=(stop,), daemon=True)
