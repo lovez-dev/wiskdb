@@ -11,8 +11,9 @@ const disk = @import("../io/io.zig");
 const coding = @import("../util/coding.zig");
 const Target = @import("../util/read_target.zig").Target;
 
-pub const vlog_page_bytes = 65536;
-const vlog_page_bitmap_bytes = 1024;
+pub const vlog_page_bytes = 32768;
+const vlog_page_bitmap_bytes = vlog_page_bytes / vlog_format.entry_align / 8;
+// Retained payload and bitmap bytes; common Entry overhead is excluded for all domains.
 pub const vlog_page_allocation_bytes = vlog_page_bytes + vlog_page_bitmap_bytes;
 const vlog_page_namespace: u64 = 1 << 63;
 
@@ -50,7 +51,6 @@ pub const OwnedBytes = struct {
 // Preserve the complete allocation and its original allocator across replacement.
 const DetachedPage = struct {
     entry: *Entry,
-    owned: OwnedBytes,
 };
 
 const Entry = struct {
@@ -66,6 +66,22 @@ const Entry = struct {
     // This prevents resurrection after detachment while releases stay lock-free.
     refs: std.atomic.Value(usize) = .init(0),
     lru: std.DoublyLinkedList.Node = .{},
+
+    fn checkedPage(self: *Entry) *CheckedPageEntry {
+        std.debug.assert(self.key.domain == .checked_vlog_page);
+        return @fieldParentPtr("base", self);
+    }
+
+    fn retainedBytes(self: *const Entry) usize {
+        return self.allocation.len +
+            @as(usize, if (self.key.domain == .checked_vlog_page) vlog_page_bitmap_bytes else 0);
+    }
+};
+
+// Only private page loads allocate this wrapper. Ordinary cache entries stay compact.
+const CheckedPageEntry = struct {
+    base: Entry,
+    bitmap: [vlog_page_bitmap_bytes]std.atomic.Value(u8),
 };
 
 /// Owns one pin. Transfer between threads requires caller synchronization;
@@ -170,9 +186,7 @@ pub const CheckedVlogPageHandle = struct {
             std.debug.assert(@sizeOf(std.atomic.Value(u8)) == 1);
             std.debug.assert(@alignOf(std.atomic.Value(u8)) == 1);
         }
-        const bit: *std.atomic.Value(u8) = @ptrCast(
-            &pinned.allocation[vlog_page_bytes + index / 8],
-        );
+        const bit = &pinned.checkedPage().bitmap[index / 8];
         if (bit.load(.acquire) & mask == 0) {
             if (comptime @import("builtin").is_test) {
                 _ = pinned.validation_checks.fetchAdd(1, .monotonic);
@@ -250,7 +264,7 @@ test "block cache checked pages: private domains isolate raw aliases and validat
     defer loaded.release();
     const pinned = loaded.pinnedEntry();
     try std.testing.expectEqual(@as(usize, vlog_page_bytes), pinned.data.len);
-    try std.testing.expectEqual(@as(usize, vlog_page_allocation_bytes), pinned.allocation.len);
+    try std.testing.expectEqual(@as(usize, vlog_page_bytes), pinned.allocation.len);
     try std.testing.expectEqual(@as(usize, 0), pinned.validation_checks.load(.monotonic));
     // Mutable external aliases remain raw and cannot expose the private bitmap.
     @constCast(raw.bytes())[vlog_format.header_len + 3] ^= 1;
@@ -414,16 +428,18 @@ test "block cache checked pages: recycle private allocation and reset all valida
     var output: [5]u8 = undefined;
     _ = try first.readValue(0, "old", 5, .{ .buffer = &output });
     const address = @intFromPtr(first.pinnedEntry().allocation.ptr);
-    @memset(first.pinnedEntry().allocation[vlog_page_bytes..], 0xff);
+    const wrapper = first.pinnedEntry().checkedPage();
+    for (&first.pinnedEntry().checkedPage().bitmap) |*bit| bit.store(0xff, .monotonic);
     first.release();
 
     var next = try cache.loadVlogPage(new_key, file, io);
     try std.testing.expectEqual(address, @intFromPtr(next.pinnedEntry().allocation.ptr));
+    try std.testing.expectEqual(wrapper, next.pinnedEntry().checkedPage());
     try std.testing.expectEqual(@as(usize, vlog_page_allocation_bytes), cache.stats().bytes);
     try std.testing.expectEqual(@as(u64, 1), cache.stats().evictions);
     try std.testing.expect(cache.acquireVlog(.{ .file_id = 1, .offset = 0 }, old_key) == null);
-    for (next.pinnedEntry().allocation[vlog_page_bytes..]) |byte| {
-        try std.testing.expectEqual(@as(u8, 0), byte);
+    for (next.pinnedEntry().checkedPage().bitmap) |byte| {
+        try std.testing.expectEqual(@as(u8, 0), byte.load(.monotonic));
     }
     try std.testing.expectEqualStrings("other", try next.readValue(
         0,
@@ -550,8 +566,7 @@ test "block cache checked pages: recycling stops at the first unpinned global vi
                 break :blk shard.takeReusableCheckedPageLocked();
             };
             defer if (detached) |owned| {
-                shard.allocator.destroy(owned.entry);
-                owned.owned.allocator.free(owned.owned.allocation);
+                shard.destroyEntry(owned.entry);
             };
 
             if (keep_pinned) {
@@ -649,28 +664,33 @@ test "block cache checked pages: recycled failures free actual owner and never p
     var page: [vlog_page_bytes]u8 = @splat(0);
     _ = testVlogRecord(1, "key", "value", &page);
     try disk.pwriteAll(file, io, &page, 0);
-    for ([_]bool{ false, true }) |fail_entry_allocation| {
+    for ([_]bool{ false, true }) |fail_map_allocation| {
         var owner = CountingAllocator{ .parent = std.testing.allocator };
-        var failing = std.testing.FailingAllocator.init(std.testing.allocator, .{});
+        var wrappers = CountingAllocator{ .parent = std.testing.allocator };
+        var failing = std.testing.FailingAllocator.init(wrappers.allocator(), .{});
         var cache = BlockCache.init(failing.allocator(), io, vlog_page_allocation_bytes);
-        defer cache.deinit();
-        const allocation = try owner.allocator().alloc(u8, vlog_page_allocation_bytes);
-        @memcpy(allocation[0..vlog_page_bytes], &page);
-        @memset(allocation[vlog_page_bytes..], 0);
-        var first = try cache.shards[0].insertDomainOwned(.checkedPage(.{
+        const shard = &cache.shards[0];
+        const allocation = try owner.allocator().dupe(u8, &page);
+        const candidate = try shard.createCheckedPageOwned(.{
             .file_id = 1,
             .offset = vlog_page_namespace,
-        }), .{
-            .data = allocation[0..vlog_page_bytes],
+        }, .{
+            .data = allocation,
             .allocation = allocation,
             .allocator = owner.allocator(),
-        }, null);
+        });
+        var first = try shard.insertEntryOwned(candidate);
         first.release();
-        const next_key = Key{ .file_id = 2, .offset = vlog_page_namespace |
-            @as(u64, if (fail_entry_allocation) 0 else vlog_page_bytes) };
-        if (fail_entry_allocation) {
+        const next_key = Key{ .file_id = 2, .offset = vlog_page_namespace | vlog_page_bytes };
+        if (fail_map_allocation) {
+            shard.mutex.lockUncancelable(io);
+            const detached = shard.takeReusableCheckedPageLocked().?;
+            shard.map.clearAndFree();
+            shard.mutex.unlock(io);
+            detached.entry.key = .checkedPage(next_key);
+            detached.entry.refs.store(1, .monotonic);
             failing.fail_index = failing.alloc_index;
-            try std.testing.expectError(error.OutOfMemory, cache.loadVlogPage(next_key, file, io));
+            try std.testing.expectError(error.OutOfMemory, shard.insertEntryOwned(detached.entry));
             try std.testing.expect(failing.has_induced_failure);
         } else {
             try std.testing.expectError(error.UnexpectedEof, cache.loadVlogPage(next_key, file, io));
@@ -678,6 +698,8 @@ test "block cache checked pages: recycled failures free actual owner and never p
         try std.testing.expectEqual(@as(usize, 0), owner.stats().allocated_bytes);
         try std.testing.expectEqual(@as(usize, 0), cache.stats().bytes);
         try std.testing.expect(cache.acquireVlog(.{ .file_id = 2, .offset = 0 }, next_key) == null);
+        cache.deinit();
+        try std.testing.expectEqual(@as(usize, 0), wrappers.stats().allocated_bytes);
     }
 }
 
@@ -730,25 +752,25 @@ test "block cache checked pages: recycled duplicate loser preserves winner bits 
     defer winner.release();
     var output: [5]u8 = undefined;
     _ = try winner.readValue(0, "key", 5, .{ .buffer = &output });
-    const allocation = try owner.allocator().alloc(u8, vlog_page_allocation_bytes);
-    @memcpy(allocation[0..vlog_page_bytes], &page);
-    @memset(allocation[vlog_page_bytes..], 0);
+    const allocation = try owner.allocator().dupe(u8, &page);
     const shard = &cache.shards[0];
-    var candidate = try shard.insertDomainOwned(.checkedPage(.{
+    const private = try shard.createCheckedPageOwned(.{
         .file_id = 2,
         .offset = vlog_page_namespace,
-    }), .{
-        .data = allocation[0..vlog_page_bytes],
+    }, .{
+        .data = allocation,
         .allocation = allocation,
         .allocator = owner.allocator(),
-    }, null);
+    });
+    var candidate = try shard.insertEntryOwned(private);
     candidate.release();
     shard.mutex.lockUncancelable(io);
     const detached = shard.takeReusableCheckedPageLocked().?;
     shard.mutex.unlock(io);
-    shard.allocator.destroy(detached.entry);
     // Simulate a competing publication after detachment but before insertion.
-    var duplicate = try shard.insertDomainOwned(.checkedPage(key), detached.owned, null);
+    detached.entry.key = .checkedPage(key);
+    detached.entry.refs.store(1, .monotonic);
+    var duplicate = try shard.insertEntryOwned(detached.entry);
     defer duplicate.release();
     try std.testing.expectEqual(winner.pinnedEntry(), duplicate.entry);
     try std.testing.expectEqual(@as(usize, 0), owner.stats().allocated_bytes);
@@ -782,17 +804,79 @@ test "block cache checked pages: admission validates namespace and frees failed 
     try std.testing.expectError(error.UnexpectedEof, short_cache.loadVlogPage(key, file, io));
     try std.testing.expectEqual(@as(usize, 0), short_cache.stats().bytes);
     try disk.pwriteAll(file, io, &page, 0);
-    for (0..5) |fail_index| {
+    // Fresh admission allocates data, then the private wrapper, then map storage.
+    // All three independent OOM boundaries must leave no bytes or pins behind.
+    for (0..3) |fail_index| {
         var oom = std.testing.FailingAllocator.init(std.testing.allocator, .{ .fail_index = fail_index });
         var cache = BlockCache.init(oom.allocator(), io, vlog_page_allocation_bytes);
         defer cache.deinit();
-        if (cache.loadVlogPage(key, file, io)) |loaded| {
-            var held = loaded;
-            held.release();
-        } else |err| {
-            try std.testing.expectEqual(error.OutOfMemory, err);
-            try std.testing.expectEqual(@as(usize, 0), cache.stats().bytes);
+        try std.testing.expectError(error.OutOfMemory, cache.loadVlogPage(key, file, io));
+        try std.testing.expect(oom.has_induced_failure);
+        try std.testing.expectEqual(@as(usize, 0), cache.stats().bytes);
+        try std.testing.expectEqual(@as(usize, 0), cache.shards[0].map.count());
+        oom.fail_index = std.math.maxInt(usize);
+        var retried = try cache.loadVlogPage(key, file, io);
+        try std.testing.expectEqual(@as(usize, 32768 + 512), cache.stats().bytes);
+        try std.testing.expectEqual(@as(usize, 32768), retried.pinnedEntry().allocation.len);
+        retried.release();
+        cache.invalidateFile(key.file_id);
+        try std.testing.expectEqual(@as(usize, 0), cache.stats().bytes);
+    }
+}
+
+test "block cache checked pages: pooled data and wrapper recycle without allocation" {
+    const CountingAllocator = @import("../util/counting_allocator.zig").CountingAllocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const io = Io{ .backend = std.testing.io };
+    const file = try tmp.dir.createFile(io.backend, "pages", .{ .read = true });
+    defer file.close(io.backend);
+    var bytes: [vlog_page_bytes]u8 = @splat(0);
+    _ = testVlogRecord(2, "new", "value", &bytes);
+    try disk.pwriteAll(file, io, &bytes, vlog_page_bytes);
+
+    for ([_]bool{ false, true }) |cross_allocator| {
+        var data_owner = CountingAllocator{ .parent = std.testing.allocator };
+        var wrapper_owner = CountingAllocator{ .parent = std.testing.allocator };
+        var failing = std.testing.FailingAllocator.init(wrapper_owner.allocator(), .{});
+        var cache = BlockCache.init(failing.allocator(), io, 32768 + 512);
+        const shard = &cache.shards[0];
+        const allocator = if (cross_allocator) data_owner.allocator() else failing.allocator();
+        const allocation = try allocator.dupe(u8, &bytes);
+        const entry = try shard.createCheckedPageOwned(.{
+            .file_id = 1,
+            .offset = vlog_page_namespace,
+        }, .{ .data = allocation, .allocation = allocation, .allocator = allocator });
+        var first = try shard.insertEntryOwned(entry);
+        for (&entry.checkedPage().bitmap) |*bit| bit.store(0xff, .monotonic);
+        first.release();
+
+        // The replacement must reuse BOTH allocations, even when their owners differ.
+        failing.fail_index = failing.alloc_index;
+        var next = try cache.loadVlogPage(.{
+            .file_id = 2,
+            .offset = vlog_page_namespace | vlog_page_bytes,
+        }, file, io);
+        try std.testing.expect(!failing.has_induced_failure);
+        try std.testing.expectEqual(entry, next.pinnedEntry());
+        try std.testing.expectEqual(allocation.ptr, next.pinnedEntry().allocation.ptr);
+        try std.testing.expectEqual(@as(usize, 32768 + 512), cache.stats().bytes);
+        for (next.pinnedEntry().checkedPage().bitmap) |bit| {
+            try std.testing.expectEqual(@as(u8, 0), bit.load(.monotonic));
         }
+        var output: [5]u8 = undefined;
+        try std.testing.expectEqualStrings("value", try next.readValue(
+            0,
+            "new",
+            5,
+            .{ .buffer = &output },
+        ));
+        next.release();
+        cache.invalidateFile(2);
+        try std.testing.expectEqual(@as(usize, 0), cache.stats().bytes);
+        cache.deinit();
+        try std.testing.expectEqual(@as(usize, 0), data_owner.stats().allocated_bytes);
+        try std.testing.expectEqual(@as(usize, 0), wrapper_owner.stats().allocated_bytes);
     }
 }
 
@@ -1199,8 +1283,7 @@ pub const Shard = struct {
         var it = self.map.valueIterator();
         while (it.next()) |entry| {
             std.debug.assert(entry.*.refs.load(.acquire) == 0);
-            entry.*.data_allocator.free(entry.*.allocation);
-            self.allocator.destroy(entry.*);
+            self.destroyEntry(entry.*);
         }
         self.mutex.unlock(self.io);
         self.map.deinit();
@@ -1252,6 +1335,8 @@ pub const Shard = struct {
         owned: OwnedBytes,
         verified_header: ?vlog_format.Header,
     ) !Handle {
+        // External OwnedBytes must never construct a trusted private page.
+        std.debug.assert(key.domain != .checked_vlog_page);
         const candidate = self.allocator.create(Entry) catch |err| {
             owned.allocator.free(owned.allocation);
             return err;
@@ -1264,29 +1349,57 @@ pub const Shard = struct {
             .data_allocator = owned.allocator,
             .refs = .init(1),
         };
-        var published = false;
-        // Registered before the guard: failures and duplicate losers free
-        // their private candidate only AFTER releasing the cache mutex.
-        defer if (!published) {
+        return self.insertEntryOwned(candidate);
+    }
+
+    // Private ownership boundary: only the page loader calls this in production.
+    // Always consumes the data, including wrapper allocation failure.
+    fn createCheckedPageOwned(self: *Shard, key: Key, owned: OwnedBytes) !*Entry {
+        std.debug.assert(owned.data.len == vlog_page_bytes);
+        std.debug.assert(owned.allocation.len == vlog_page_bytes);
+        const page = self.allocator.create(CheckedPageEntry) catch |err| {
             owned.allocator.free(owned.allocation);
-            self.allocator.destroy(candidate);
+            return err;
         };
+        page.base = .{
+            .key = .checkedPage(key),
+            .data = owned.data,
+            .allocation = owned.allocation,
+            .data_allocator = owned.allocator,
+            .refs = .init(1),
+        };
+        for (&page.bitmap) |*bit| bit.* = .init(0);
+        return &page.base;
+    }
+
+    fn destroyEntry(self: *Shard, entry: *Entry) void {
+        entry.data_allocator.free(entry.allocation);
+        if (entry.key.domain == .checked_vlog_page) {
+            self.allocator.destroy(entry.checkedPage());
+        } else {
+            self.allocator.destroy(entry);
+        }
+    }
+
+    // Consumes the complete private candidate, including duplicate losers and OOM.
+    fn insertEntryOwned(self: *Shard, candidate: *Entry) !Handle {
+        var published = false;
+        // Candidate and retired destruction occur after the guard unlocks.
+        defer if (!published) self.destroyEntry(candidate);
         var retired: std.DoublyLinkedList = .{};
-        // The list owns detached, unreferenced entries; no allocation is
-        // needed to defer their destruction until after the guard unlocks.
         defer self.destroyRetired(&retired);
         var guard = self.insert_profile.lock(&self.mutex, self.io);
         defer guard.unlock();
-        if (self.map.get(key)) |entry| {
+        if (self.map.get(candidate.key)) |entry| {
             _ = entry.refs.fetchAdd(1, .monotonic);
             return .{ .cache = self, .entry = entry };
         }
         const previous_capacity = self.map.capacity();
-        try self.map.put(key, candidate);
+        try self.map.put(candidate.key, candidate);
         if (self.map.capacity() != previous_capacity) self.removals_since_rehash = 0;
         published = true;
         self.lru.prepend(&candidate.lru);
-        self.used += owned.allocation.len;
+        self.used += candidate.retainedBytes();
         self.evictLocked(&retired);
         return .{ .cache = self, .entry = candidate };
     }
@@ -1302,21 +1415,16 @@ pub const Shard = struct {
             // Reuse only the normal global LRU victim. Skipping another domain
             // would evict a newer page instead of the oldest reclaimable entry.
             if (entry.key.domain != .checked_vlog_page or
-                entry.allocation.len != vlog_page_allocation_bytes)
+                entry.allocation.len != vlog_page_bytes)
             {
                 return null;
             }
             self.removeIndexLocked(entry.key);
             self.lru.remove(current);
-            self.used -= entry.allocation.len;
+            self.used -= entry.retainedBytes();
             self.evictions += 1;
             return .{
                 .entry = entry,
-                .owned = .{
-                    .data = entry.data,
-                    .allocation = entry.allocation,
-                    .allocator = entry.data_allocator,
-                },
             };
         }
         return null;
@@ -1336,7 +1444,7 @@ pub const Shard = struct {
             const entry = victim orelse break;
             self.lru.remove(&entry.lru);
             self.removeIndexLocked(entry.key);
-            self.used -= entry.allocation.len;
+            self.used -= entry.retainedBytes();
             self.evictions += 1;
             retired.append(&entry.lru);
         }
@@ -1361,8 +1469,7 @@ pub const Shard = struct {
     fn destroyRetired(self: *Shard, retired: *std.DoublyLinkedList) void {
         while (retired.popLast()) |node| {
             const entry: *Entry = @fieldParentPtr("lru", node);
-            entry.data_allocator.free(entry.allocation);
-            self.allocator.destroy(entry);
+            self.destroyEntry(entry);
         }
     }
 
@@ -1394,7 +1501,7 @@ pub const Shard = struct {
             }
             self.lru.remove(current);
             self.removeIndexLocked(entry.key);
-            self.used -= entry.allocation.len;
+            self.used -= entry.retainedBytes();
             retired.append(current);
         }
     }
@@ -1647,8 +1754,8 @@ pub const BlockCache = struct {
 
     /// Read a complete immutable VLog page into cache-owned memory. Callers must
     /// prove the page is fully written and will never change (not an active tail).
-    /// No external bytes enter this domain. Its trailing atomic bitmap belongs
-    /// to the same allocation and budget; duplicate losers never transfer bits.
+    /// No external bytes enter this domain. Its wrapper-owned atomic bitmap is
+    /// charged to the same budget; duplicate losers never transfer bits.
     pub fn loadVlogPage(
         self: *BlockCache,
         key: Key,
@@ -1672,30 +1779,37 @@ pub const BlockCache = struct {
                 detached = shard.takeReusableCheckedPageLocked();
             }
         }
-        // Entry destruction, file I/O, and allocation cleanup must stay outside
-        // the mutex. A recycled allocation keeps its actual backing allocator.
-        const owned: OwnedBytes = if (detached) |page| recycled: {
-            shard.allocator.destroy(page.entry);
-            break :recycled page.owned;
-        } else fresh: {
-            const allocation = try shard.allocator.alloc(u8, vlog_page_allocation_bytes);
-            break :fresh .{
-                .data = allocation[0..vlog_page_bytes],
+        // Detached wrappers and data remain private across I/O, preserving both
+        // allocation owners. No allocation or destruction occurs under the lock.
+        const candidate = if (detached) |page| page.entry else fresh: {
+            const allocation = try shard.allocator.alloc(u8, vlog_page_bytes);
+            break :fresh try shard.createCheckedPageOwned(key, .{
+                .data = allocation,
                 .allocation = allocation,
                 .allocator = shard.allocator,
-            };
+            });
         };
         var transferred = false;
-        defer if (!transferred) owned.allocator.free(owned.allocation);
-        const got = try file.readPositionalAll(io.backend, owned.data, offset);
-        if (got != owned.data.len) return error.UnexpectedEof;
-        @memset(owned.allocation[vlog_page_bytes..], 0);
-        transferred = true; // insertDomainOwned consumes both winners and losers.
-        return .fromHandle(try shard.insertDomainOwned(.checkedPage(key), .{
+        defer if (!transferred) shard.destroyEntry(candidate);
+        const got = try file.readPositionalAll(io.backend, candidate.data, offset);
+        if (got != candidate.data.len) return error.UnexpectedEof;
+        const owned = OwnedBytes{
+            .data = candidate.data,
+            .allocation = candidate.allocation,
+            .allocator = candidate.data_allocator,
+        };
+        // Reset all record identity, reference and trust state before publication.
+        // The detached entry has no observers; fresh entries follow the same path.
+        candidate.* = .{
+            .key = .checkedPage(key),
             .data = owned.data,
             .allocation = owned.allocation,
-            .allocator = owned.allocator,
-        }, null));
+            .data_allocator = owned.allocator,
+            .refs = .init(1),
+        };
+        for (&candidate.checkedPage().bitmap) |*bit| bit.* = .init(0);
+        transferred = true; // Consumes candidates on OOM and duplicate loss too.
+        return .fromHandle(try shard.insertEntryOwned(candidate));
     }
 
     /// Copies a complete record into a private immutable allocation after verifying
