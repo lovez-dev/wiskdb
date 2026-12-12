@@ -1,0 +1,81 @@
+name: Write-stage diagnostics (manual only)
+
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+  actions: read
+
+concurrency:
+  group: profile-write-2bcfe64
+  cancel-in-progress: false
+
+jobs:
+  profile:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 90
+    env:
+      GH_TOKEN: ${{ github.token }}
+      GH_PROMPT_DISABLED: '1'
+      PYTHONDONTWRITEBYTECODE: '1'
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          fetch-depth: 0
+      - name: Refuse other active runs and start API evidence monitor
+        shell: bash
+        run: |
+          set -euo pipefail
+          mkdir -p tmp/profile-write-2bcfe64-evidence
+          python3 scripts/profile_write_2bcfe64.py guard
+          nohup python3 scripts/profile_write_2bcfe64.py monitor > tmp/profile-write-2bcfe64-evidence/actions-monitor.log 2>&1 &
+          echo "$!" > tmp/profile-write-2bcfe64-evidence/actions-monitor.pid
+      - uses: mlugg/setup-zig@d1434d08867e3ee9daa34448df10607b98908d29 # v2
+        with:
+          version: 0.17.1
+      - name: Prepare tools and validate source and benchmark before sampling
+        shell: bash
+        run: |
+          set -euo pipefail
+          evidence=tmp/profile-write-2bcfe64-evidence
+          python3 scripts/profile_write_2bcfe64.py guard
+          sudo apt-get update > "$evidence/apt-update.log" 2>&1
+          sudo apt-get install -y linux-tools-generic strace binutils time > "$evidence/apt-install.log" 2>&1
+          python3 scripts/profile_write_2bcfe64.py verify
+          zig fmt --check profile.build.zig benchmarks/profile_write_2bcfe64.zig > "$evidence/format.log" 2>&1
+          zig build --build-file profile.build.zig test-bench -Doptimize=safe -j2 --summary all > "$evidence/self-test.log" 2>&1
+          zig build --build-file profile.build.zig bench -Doptimize=fast -j2 --summary all > "$evidence/build.log" 2>&1
+          python3 scripts/profile_write_2bcfe64.py guard
+      - name: Collect independent CPU and syscall passes in strict sequence
+        shell: bash
+        run: python3 scripts/profile_write_2bcfe64.py profile
+      - name: Stop monitor and finalize evidence, retaining invalid runs
+        if: always()
+        shell: bash
+        run: |
+          set -euo pipefail
+          evidence=tmp/profile-write-2bcfe64-evidence
+          touch "$evidence/stop-monitor"
+          if [ -f "$evidence/actions-monitor.pid" ]; then
+            for attempt in $(seq 1 240); do
+              if [ -f "$evidence/monitor-stopped" ]; then break; fi
+              sleep 1
+            done
+          fi
+          python3 scripts/profile_write_2bcfe64.py finish
+      - name: Retain raw diagnostic inputs, profiles and identity
+        if: always()
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        with:
+          name: profile-write-2bcfe64-${{ github.run_id }}
+          path: |
+            tmp/profile-write-2bcfe64-evidence/**
+            !tmp/profile-write-2bcfe64-evidence/*-database/**
+            zig-out/bin/wiskdb-bench
+            benchmarks/profile_write_2bcfe64.zig
+            profile.build.zig
+            scripts/profile_write_2bcfe64.py
+            scripts/README-profile-write.md
+          retention-days: 14
+          if-no-files-found: warn
