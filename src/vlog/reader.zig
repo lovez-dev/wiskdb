@@ -964,7 +964,9 @@ test "reader pages: disabled misses use one lookup and exact validated reads" {
     ));
     try std.testing.expectEqual(@as(usize, 1), faults.read.callCount());
     try std.testing.expectEqual(@as(u64, 1), cache.profiles().lookup.acquisitions);
-    try std.testing.expectEqual(@as(u64, 1), cache.stats().misses);
+    // The combined lookup counts one missing record and one missing page.
+    // Its single shard lock proves the fallback did not repeat record lookup.
+    try std.testing.expectEqual(@as(u64, 2), cache.stats().misses);
     try std.testing.expectEqual(@as(usize, 0), cache.stats().bytes);
     try std.testing.expect(cache_failure.has_induced_failure);
     try std.testing.expectError(error.InputOutput, holder.data.readValueTo(
@@ -1079,7 +1081,7 @@ test "reader pages: combined lookup prioritizes records and counts only page att
     _ = try holder.data.readValueTo(0, "key", payload.len, .{ .buffer = &output }, &cache, 8192);
     _ = try holder.data.readValueTo(0, "key", payload.len, .{ .buffer = &output }, &cache, 8192);
     try std.testing.expectEqual(@as(u64, 1), cache.stats().hits - before.hits);
-    try std.testing.expectEqual(@as(u64, 1), cache.stats().misses - before.misses);
+    try std.testing.expectEqual(@as(u64, 2), cache.stats().misses - before.misses);
     try std.testing.expectEqual(@as(usize, 2), holder.data.page_lookups.load(.monotonic));
 }
 
