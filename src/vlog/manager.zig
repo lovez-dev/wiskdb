@@ -19,6 +19,8 @@ pub const Manager = struct {
     writer: writer.Writer,
     next_id: u64,
     threshold: u64,
+    /// Set from the shared cache before this manager is published to readers.
+    cache_budget: usize = 0,
     /// Retained reader handles keyed by file id; the cache itself is the
     /// "active reader" ref that deletion logic must respect.
     readers: std.AutoHashMap(u64, *reader.Reader.Holder),
@@ -271,7 +273,9 @@ pub const Manager = struct {
         const gop = try self.readers.getOrPut(file_id);
         if (!gop.found_existing) {
             errdefer _ = self.readers.remove(file_id);
-            gop.value_ptr.* = try reader.Reader.open(self.allocator, self.dir, self.io, file_id);
+            gop.value_ptr.* = try reader.Reader.openWithCacheBudget(
+                self.allocator, self.dir, self.io, file_id, self.cache_budget,
+            );
         }
         gop.value_ptr.*.acquire();
         return gop.value_ptr.*;
@@ -844,6 +848,36 @@ test "manager scan: read errors retain only the scoped lease and deinit releases
     }
     try m.retire(p.file_id);
     try std.testing.expect(!m.hasReader(p.file_id));
+}
+
+test "manager adaptive pages: real pre-write rotation stays below cache-sized threshold" {
+    const a = std.testing.allocator;
+    const io = Io{ .backend = std.testing.io };
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var m = try Manager.open(a, tmp.dir, io, 1, min_file_size);
+    defer m.close(io);
+    m.cache_budget = min_file_size;
+    const value: [4096]u8 = @splat(0x61);
+    const key = "0123456789abcdef";
+    const first = try m.append(io, 1, 0, key, &value, null);
+    var seq: u64 = 2;
+    while (m.writer.file_id == first.file_id) : (seq += 1) {
+        _ = try m.append(io, seq, 0, key, &value, null);
+    }
+    const length = blk: {
+        const holder = try m.acquireReader(first.file_id);
+        defer holder.release();
+        const length = try holder.data.file.length(io.backend);
+        try std.testing.expect(length < min_file_size);
+        try std.testing.expectEqual(@as(usize, 65536), holder.data.checked_page_bytes);
+        break :blk length;
+    };
+    m.evictReader(first.file_id);
+    m.cache_budget = @intCast(length);
+    const small = try m.acquireReader(first.file_id);
+    defer small.release();
+    try std.testing.expectEqual(@as(usize, 8192), small.data.checked_page_bytes);
 }
 
 test "manager scan cursor: file switches and closing preserve one page and release before retirement" {

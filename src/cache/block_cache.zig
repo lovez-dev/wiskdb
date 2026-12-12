@@ -11,6 +11,7 @@ const disk = @import("../io/io.zig");
 const coding = @import("../util/coding.zig");
 const Target = @import("../util/read_target.zig").Target;
 
+pub const vlog_small_page_bytes = 8192;
 pub const vlog_page_bytes = 65536;
 const vlog_page_bitmap_bytes = 1024;
 pub const vlog_page_allocation_bytes = vlog_page_bytes + vlog_page_bitmap_bytes;
@@ -23,7 +24,7 @@ pub const Key = struct { file_id: u64, offset: u64 };
 const MapKey = struct {
     file_id: u64,
     offset: u64,
-    domain: enum { raw, verified_vlog, checked_vlog_page },
+    domain: enum { raw, verified_vlog, checked_vlog_page, checked_vlog_page_small },
 
     fn raw(key: Key) MapKey {
         return .{ .file_id = key.file_id, .offset = key.offset, .domain = .raw };
@@ -35,6 +36,12 @@ const MapKey = struct {
 
     fn checkedPage(key: Key) MapKey {
         return .{ .file_id = key.file_id, .offset = key.offset, .domain = .checked_vlog_page };
+    }
+
+    fn checkedPageSize(key: Key, size: usize) MapKey {
+        var result = checkedPage(key);
+        if (size == vlog_small_page_bytes) result.domain = .checked_vlog_page_small;
+        return result;
     }
 };
 
@@ -143,6 +150,9 @@ pub const CheckedVlogPageHandle = struct {
         return @ptrCast(@alignCast(self.pin));
     }
 
+    pub fn pinnedSize(self: CheckedVlogPageHandle) usize {
+        return self.pinnedEntry().data.len;
+    }
     pub fn readValue(
         self: CheckedVlogPageHandle,
         start: usize,
@@ -150,10 +160,11 @@ pub const CheckedVlogPageHandle = struct {
         value_len: usize,
         target: Target,
     ) ![]const u8 {
-        if (start >= vlog_page_bytes or start % vlog_format.entry_align != 0) {
+        const page_size = self.pinnedEntry().data.len;
+        if (start >= page_size or start % vlog_format.entry_align != 0) {
             return error.VLogCorrupted;
         }
-        const remaining = vlog_page_bytes - start;
+        const remaining = page_size - start;
         const payload_len = std.math.add(usize, expected_key.len, value_len) catch
             return error.VLogCorrupted;
         const length = std.math.add(
@@ -171,7 +182,7 @@ pub const CheckedVlogPageHandle = struct {
             std.debug.assert(@alignOf(std.atomic.Value(u8)) == 1);
         }
         const bit: *std.atomic.Value(u8) = @ptrCast(
-            &pinned.allocation[vlog_page_bytes + index / 8],
+            &pinned.allocation[page_size + index / 8],
         );
         if (bit.load(.acquire) & mask == 0) {
             if (comptime @import("builtin").is_test) {
@@ -227,6 +238,48 @@ pub const VlogHandle = union(enum) {
         }
     }
 };
+
+test "block cache checked pages: sizes isolate same offset and charge exact allocations" {
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const io = Io{ .backend = std.testing.io };
+    const file = try tmp.dir.createFile(io.backend, "sizes", .{ .read = true });
+    defer file.close(io.backend);
+    var bytes: [vlog_page_bytes]u8 = @splat(0);
+    _ = testVlogRecord(1, "key", "first", &bytes);
+    try disk.pwriteAll(file, io, &bytes, 0);
+    var cache = BlockCache.init(std.testing.allocator, io, 3 * vlog_page_allocation_bytes);
+    defer cache.deinit();
+    const key = Key{ .file_id = 8, .offset = vlog_page_namespace };
+    var large = try cache.loadVlogPageSized(key, file, io, vlog_page_bytes);
+    defer large.release();
+    _ = testVlogRecord(2, "key", "other", &bytes);
+    try disk.pwriteAll(file, io, &bytes, 0);
+    var small = try cache.loadVlogPageSized(key, file, io, vlog_small_page_bytes);
+    defer small.release();
+    try std.testing.expect(large.pin != small.pin);
+    try std.testing.expectEqual(@as(usize, 66560 + 8320), cache.stats().bytes);
+    var out: [5]u8 = undefined;
+    for (0..2) |_| {
+        try std.testing.expectEqualStrings("first", try large.readValue(
+            0, "key", 5, .{ .buffer = &out },
+        ));
+        try std.testing.expectEqualStrings("other", try small.readValue(
+            0, "key", 5, .{ .buffer = &out },
+        ));
+    }
+    try std.testing.expectEqual(@as(usize, 1), large.testValidationChecks());
+    try std.testing.expectEqual(@as(usize, 1), small.testValidationChecks());
+    for ([_]usize{ vlog_small_page_bytes, vlog_page_bytes }) |size| {
+        var selected = cache.acquireVlogSized(.{ .file_id = 8, .offset = 0 }, key, size).?;
+        defer selected.release();
+        try std.testing.expectEqual(size, selected.checked_page.pinnedSize());
+    }
+    cache.invalidateFile(8);
+    try std.testing.expectEqualStrings("first", try large.readValue(
+        0, "key", 5, .{ .buffer = &out },
+    ));
+}
 
 test "block cache checked pages: private domains isolate raw aliases and validate each start" {
     var tmp = std.testing.tmpDir(.{});
@@ -813,13 +866,15 @@ test "block cache checked pages: concurrent validation pins survive eviction and
         fn check(self: *@This()) !void {
             while (!self.start.load(.acquire)) std.atomic.spinLoopHint();
             for (0..64) |i| {
-                var held = try self.cache.loadVlogPage(
+                const size: usize = if (i % 2 == 0) vlog_small_page_bytes else vlog_page_bytes;
+                var held = try self.cache.loadVlogPageSized(
                     .{
                         .file_id = 9,
                         .offset = vlog_page_namespace | @as(u64, (i % 2) * vlog_page_bytes),
                     },
                     self.file,
                     self.io,
+                    size,
                 );
                 defer held.release();
                 var output: [5]u8 = undefined;
@@ -1294,6 +1349,10 @@ pub const Shard = struct {
     // Caller holds the shard mutex. New pins cannot race detachment; acquire
     // observes the final release before the allocation becomes private again.
     fn takeReusableCheckedPageLocked(self: *Shard) ?DetachedPage {
+        return self.takeReusableCheckedPageSizeLocked(vlog_page_bytes);
+    }
+
+    fn takeReusableCheckedPageSizeLocked(self: *Shard, page_size: usize) ?DetachedPage {
         var node = self.lru.last;
         while (node) |current| {
             node = current.prev;
@@ -1301,8 +1360,8 @@ pub const Shard = struct {
             if (entry.refs.load(.acquire) != 0) continue;
             // Reuse only the normal global LRU victim. Skipping another domain
             // would evict a newer page instead of the oldest reclaimable entry.
-            if (entry.key.domain != .checked_vlog_page or
-                entry.allocation.len != vlog_page_allocation_bytes)
+            if (entry.key.domain != MapKey.checkedPageSize(.{ .file_id = 0, .offset = 0 }, page_size).domain or
+                entry.allocation.len != page_size + page_size / 64)
             {
                 return null;
             }
@@ -1597,6 +1656,12 @@ pub const BlockCache = struct {
         return cache;
     }
 
+    /// Effective total byte budget after shard rounding, immutable after initialization.
+    pub fn capacityBytes(self: *const BlockCache) usize {
+        var total: usize = 0;
+        for (self.shards[0..self.shard_count]) |shard| total += shard.capacity;
+        return total;
+    }
     fn shardIndex(self: *const BlockCache, key: Key) usize {
         if (self.shard_count == 1) {
             return 0;
@@ -1614,6 +1679,15 @@ pub const BlockCache = struct {
     /// Verified records take priority over raw records, checked pages and raw pages.
     /// Same-shard choices share one lock; no two shard locks are held together.
     pub fn acquireVlog(self: *BlockCache, key: Key, page: ?Key) ?VlogHandle {
+        return self.acquireVlogSized(key, page, vlog_page_bytes);
+    }
+
+    pub fn acquireVlogSized(
+        self: *BlockCache,
+        key: Key,
+        page: ?Key,
+        page_size: usize,
+    ) ?VlogHandle {
         const shard = &self.shards[self.shardIndex(key)];
         {
             var guard = shard.lookup_profile.lock(&shard.mutex, shard.io);
@@ -1624,7 +1698,7 @@ pub const BlockCache = struct {
             if (shard.acquireDomainLocked(.raw(key), true)) |held| return .{ .raw = held };
             if (page) |page_key| {
                 if (self.shardIndex(page_key) == self.shardIndex(key)) {
-                    return acquireVlogPageLocked(shard, page_key);
+                    return acquireVlogPageLocked(shard, page_key, page_size);
                 }
             }
         }
@@ -1632,13 +1706,13 @@ pub const BlockCache = struct {
             const page_shard = &self.shards[self.shardIndex(page_key)];
             var guard = page_shard.lookup_profile.lock(&page_shard.mutex, page_shard.io);
             defer guard.unlock();
-            return acquireVlogPageLocked(page_shard, page_key);
+            return acquireVlogPageLocked(page_shard, page_key, page_size);
         }
         return null;
     }
 
-    fn acquireVlogPageLocked(shard: *Shard, key: Key) ?VlogHandle {
-        if (shard.acquireDomainLocked(.checkedPage(key), false)) |held| {
+    fn acquireVlogPageLocked(shard: *Shard, key: Key, page_size: usize) ?VlogHandle {
+        if (shard.acquireDomainLocked(.checkedPageSize(key, page_size), false)) |held| {
             return .{ .checked_page = .fromHandle(held) };
         }
         if (shard.acquireLocked(key)) |held| return .{ .page = held };
@@ -1655,9 +1729,24 @@ pub const BlockCache = struct {
         file: disk.File,
         io: Io,
     ) !CheckedVlogPageHandle {
+        return self.loadVlogPageSized(key, file, io, vlog_page_bytes);
+    }
+
+    /// Private checked-page domains include geometry; same-offset pages never alias.
+    pub fn loadVlogPageSized(
+        self: *BlockCache,
+        key: Key,
+        file: disk.File,
+        io: Io,
+        page_size: usize,
+    ) !CheckedVlogPageHandle {
+        if (page_size != vlog_page_bytes and page_size != vlog_small_page_bytes) {
+            return error.VLogCorrupted;
+        }
+        const allocation_bytes = page_size + page_size / 64;
         const offset = key.offset & ~vlog_page_namespace;
         if (key.offset & vlog_page_namespace == 0 or
-            offset % vlog_page_bytes != 0 or offset > std.math.maxInt(u32))
+            offset % page_size != 0 or offset > std.math.maxInt(u32))
         {
             return error.VLogCorrupted;
         }
@@ -1667,9 +1756,9 @@ pub const BlockCache = struct {
             var guard = shard.insert_profile.lock(&shard.mutex, shard.io);
             defer guard.unlock();
             const needs_room = shard.used > shard.capacity or
-                vlog_page_allocation_bytes > shard.capacity - shard.used;
-            if (needs_room and !shard.map.contains(.checkedPage(key))) {
-                detached = shard.takeReusableCheckedPageLocked();
+                allocation_bytes > shard.capacity - shard.used;
+            if (needs_room and !shard.map.contains(.checkedPageSize(key, page_size))) {
+                detached = shard.takeReusableCheckedPageSizeLocked(page_size);
             }
         }
         // Entry destruction, file I/O, and allocation cleanup must stay outside
@@ -1678,9 +1767,9 @@ pub const BlockCache = struct {
             shard.allocator.destroy(page.entry);
             break :recycled page.owned;
         } else fresh: {
-            const allocation = try shard.allocator.alloc(u8, vlog_page_allocation_bytes);
+            const allocation = try shard.allocator.alloc(u8, allocation_bytes);
             break :fresh .{
-                .data = allocation[0..vlog_page_bytes],
+                .data = allocation[0..page_size],
                 .allocation = allocation,
                 .allocator = shard.allocator,
             };
@@ -1689,9 +1778,9 @@ pub const BlockCache = struct {
         defer if (!transferred) owned.allocator.free(owned.allocation);
         const got = try file.readPositionalAll(io.backend, owned.data, offset);
         if (got != owned.data.len) return error.UnexpectedEof;
-        @memset(owned.allocation[vlog_page_bytes..], 0);
+        @memset(owned.allocation[page_size..], 0);
         transferred = true; // insertDomainOwned consumes both winners and losers.
-        return .fromHandle(try shard.insertDomainOwned(.checkedPage(key), .{
+        return .fromHandle(try shard.insertDomainOwned(.checkedPageSize(key, page_size), .{
             .data = owned.data,
             .allocation = owned.allocation,
             .allocator = owned.allocator,

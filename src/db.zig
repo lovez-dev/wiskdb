@@ -353,6 +353,7 @@ pub const Db = struct {
             options.block_cache_shards,
         );
         errdefer tables.deinit();
+        vlog.cache_budget = tables.block_cache.capacityBytes();
         tables.acquire_profile.enabled = options.profile_read_locks;
         tables.block_cache.enableProfiling(options.profile_read_locks);
 
