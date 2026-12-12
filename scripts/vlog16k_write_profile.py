@@ -79,7 +79,7 @@ def verify_output(label):
 
 identity = {"diagnostic_only": True, "base": BASE, "candidate": CAND,
             "affinity": AFFINITY, "sources": {}, "binaries": {},
-            "note": "Unchanged full seven phases and checks; one fsync-only pass per variant after prior CPU-profile evidence"}
+            "note": "Unchanged full seven phases and checks; one seccomp fsync plus CPU-profile attribution pass per variant after prior evidence"}
 run("head", ["git", "rev-parse", "HEAD"])
 for label, command in [("cpu", ["lscpu"]), ("uname", ["uname", "-a"]),
                        ("zig", ["zig", "env"]), ("perf", [PERF, "version"]),
@@ -98,15 +98,17 @@ for name, ref in [("baseline", BASE), ("candidate", CAND)]:
     run(name + "-disassembly", ["objdump", "-d", "-l", "--demangle", str(binary)])
 (OUT / "identity.json").write_text(json.dumps(identity, indent=2) + "\n")
 results = {}
-# Follow-up only: exact fsync durations without CPU sampling or mmap ptrace overhead.
-# Syscall tracing is deliberately separate from timing/profiling to avoid ptrace distortion.
+# One final attribution pass uses seccomp to trap only fsync, avoiding ptrace stops on writes.
 for name in ("baseline", "candidate"):
     label = "trace-" + name
     stop = threading.Event()
     monitor = threading.Thread(target=telemetry, args=(label, stop))
     monitor.start()
     try:
-        run(label, ["strace", "-f", "-ttt", "-T", "-e", "trace=fsync,fdatasync",
+        data = OUT / (label + ".data")
+        run(label, ["sudo", "-n", PERF, "record", "--clockid", "mono", "-e", "cpu-clock",
+                    "-F", "1999", "--call-graph", "dwarf,8192", "-o", str(data), "--",
+                    "strace", "--seccomp-bpf", "-f", "-ttt", "-T", "-e", "trace=fsync,fdatasync",
                     "-o", str(OUT / (label + "-syscalls.txt")),
                     "taskset", "-c", ",".join(map(str, AFFINITY)),
                     str(OUT / (name + "-wiskdb-bench")), str(OUT / (label + "-db")), "65536", "4096", "async"])
@@ -115,6 +117,12 @@ for name in ("baseline", "candidate"):
         monitor.join()
     rows, windows = verify_output(label)
     results[label] = rows
+    for phase, window in windows.items():
+        interval = window["start"] + "," + window["end"]
+        common = ["sudo", "-n", PERF, "report", "-f", "--stdio", "--inline", "--time", interval, "-i", str(data)]
+        run(label + "-" + phase + "-self", common + ["--show-nr-samples", "--no-children", "--call-graph", "none", "--percent-limit", "0.3"])
+        run(label + "-" + phase + "-callgraph", common + ["--children", "--call-graph", "graph,1,caller", "--percent-limit", "1"])
+        run(label + "-" + phase + "-lines", common + ["--show-nr-samples", "--no-children", "--call-graph", "none", "--sort", "symbol,srcline", "--percent-limit", "0.3"])
 (OUT / "results.json").write_text(json.dumps(results, indent=2) + "\n")
 checksums = [[(row["workload"], row["checksum"], row["operations"]) for row in rows] for rows in results.values()]
 assert all(row == checksums[0] for row in checksums)
