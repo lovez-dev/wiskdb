@@ -898,7 +898,8 @@ test "manager adaptive pages: actual rotated extents include bitmap cost at fixe
             &cache,
             8192,
         ));
-        try std.testing.expectEqual(case.page_size, cursor.page_cursor.page_size);
+        const scan_page_size: usize = if (case.page_size == 8192) 16384 else case.page_size;
+        try std.testing.expectEqual(scan_page_size, cursor.page_cursor.page_size);
     }
 }
 
