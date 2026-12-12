@@ -46,11 +46,15 @@ def process_start(pid):
 
 
 def signal_group(pid, signum):
+    privileged = "sudo" in OWNED.get(pid, {}).get("command", [])
     try:
         os.killpg(pid, signum)
     except ProcessLookupError:
-        pass
+        return
     except PermissionError:
+        privileged = True
+    # killpg may succeed for a user-owned wrapper while leaving root-owned perf children.
+    if privileged and group_alive(pid):
         subprocess.run(["sudo", "-n", "kill", "-s", signal.Signals(signum).name,
                         "--", f"-{pid}"], check=True, timeout=10)
 
