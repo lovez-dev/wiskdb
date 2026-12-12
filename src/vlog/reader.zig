@@ -3538,7 +3538,7 @@ test "reader scan crossing: header key value and footer use one retained neighbo
     const size = 8192;
     const key: [40]u8 = @splat('k');
     const value: [72]u8 = @splat('v');
-    // Footer crossing requires an empty key and a four-byte-aligned frame length.
+    // An unaligned footer end crosses the boundary despite an aligned record start.
     const starts = [_]usize{ size - 8, size - 48, size - 96, size - 48 };
     for (starts, 0..) |start, which| {
         var tmp = std.testing.tmpDir(.{});
@@ -3592,7 +3592,7 @@ test "reader scan crossing: header key value and footer use one retained neighbo
             &cursor,
         ));
         try std.testing.expectEqual(@as(usize, 1), cursor.page.?.testValidationChecks());
-        // Backward and foreign-cache requests use the original exact fallback.
+        // Point reads retain the original exact-record fallback.
         cursor.clear();
         const point = try holder.data.readValueTo(
             start,
