@@ -57,7 +57,10 @@ inline fn multiply(a: Vector, b: Vector, comptime selector: u8) Vector {
 }
 
 inline fn load(bytes: []const u8) Vector {
-    return @bitCast(bytes[0..16].*);
+    // Keep the load in vector form: byte-array bitcasts can lower to scalar
+    // byte assembly instead of one unaligned SIMD load.
+    const vector: *align(1) const Vector = @ptrCast(bytes.ptr);
+    return vector.*;
 }
 
 inline fn fold(a: Vector, b: Vector, constants: Vector) Vector {
