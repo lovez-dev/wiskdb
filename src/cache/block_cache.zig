@@ -50,6 +50,7 @@ pub const Shard = struct {
     capacity: usize,
     used: usize = 0,
     map: std.AutoHashMap(Key, *Entry),
+    removals_since_rehash: usize = 0,
     lru: std.DoublyLinkedList = .{},
     mutex: Io.Mutex = Io.Mutex.init,
     lookup_profile: lp.Profile = .{},
@@ -140,7 +141,9 @@ pub const Shard = struct {
             entry.refs += 1;
             return .{ .cache = self, .entry = entry };
         }
+        const previous_capacity = self.map.capacity();
         try self.map.put(key, candidate);
+        if (self.map.capacity() != previous_capacity) self.removals_since_rehash = 0;
         published = true;
         self.lru.prepend(&candidate.lru);
         self.used += owned.allocation.len;
@@ -161,10 +164,26 @@ pub const Shard = struct {
             }
             const entry = victim orelse break;
             self.lru.remove(&entry.lru);
-            _ = self.map.remove(entry.key);
+            self.removeIndexLocked(entry.key);
             self.used -= entry.allocation.len;
             self.evictions += 1;
             retired.append(&entry.lru);
+        }
+    }
+
+    // Count deletions conservatively: reused tombstones may make this an
+    // overestimate. Rehash before they can consume the table's empty slots;
+    // otherwise misses eventually probe every bucket despite a bounded LRU.
+    // This is allocation-free and moves only map slots, never pinned Entries.
+    // At most 1/8 of the slots can be tombstones between rebuilds. Combined
+    // with HashMap's 80% live-entry limit, this leaves room to stop misses.
+    fn removeIndexLocked(self: *Shard, key: Key) void {
+        const removed = self.map.remove(key);
+        std.debug.assert(removed);
+        self.removals_since_rehash += 1;
+        if (self.removals_since_rehash >= self.map.capacity() / 8) {
+            self.map.rehash();
+            self.removals_since_rehash = 0;
         }
     }
 
@@ -203,12 +222,77 @@ pub const Shard = struct {
                 continue;
             }
             self.lru.remove(current);
-            _ = self.map.remove(entry.key);
+            self.removeIndexLocked(entry.key);
             self.used -= entry.allocation.len;
             retired.append(current);
         }
     }
 };
+
+test "block cache: sustained churn retains empty index buckets and pinned ownership" {
+    for ([_]usize{ 64, 100 }) |live| {
+        for ([_]u64{ 152, 4120, 65536 }) |stride| {
+            var cache = Shard.init(std.testing.allocator, .{ .backend = std.testing.io }, live * 4);
+            defer cache.deinit();
+            var pinned = try cache.insertCopy(.{ .file_id = 99, .offset = 0 }, "held");
+            defer pinned.release();
+            const pinned_entry = pinned.entry;
+            for (0..live * 64) |index| {
+                const key = Key{ .file_id = 7, .offset = index * stride };
+                try std.testing.expect(cache.acquire(key) == null);
+                var handle = try cache.insertCopy(key, "data");
+                try std.testing.expectEqualStrings("data", handle.bytes());
+                handle.release();
+                try std.testing.expectEqual(@as(usize, live * 4), cache.capacity);
+                try std.testing.expect(cache.used <= cache.capacity);
+
+                // Misses stop at empty buckets. This is a structural bound rather
+                // than a timing assertion, including immediately before a rebuild.
+                var empty: usize = 0;
+                for (cache.map.unmanaged.metadata.?[0..cache.map.capacity()]) |metadata| {
+                    empty += @intFromBool(metadata.isFree());
+                }
+                try std.testing.expect(empty >= cache.map.capacity() / 16);
+                try std.testing.expectEqual(pinned_entry, pinned.entry);
+                try std.testing.expectEqualStrings("held", pinned.bytes());
+            }
+            try std.testing.expectEqual(@as(usize, live), cache.map.count());
+            try std.testing.expectEqual(@as(usize, live * 4), cache.used);
+            try std.testing.expectEqual(@as(u64, live * 64 - live + 1), cache.evictions);
+            try std.testing.expect(cache.acquire(.{ .file_id = 7, .offset = 0 }) == null);
+            var newest = cache.acquire(.{ .file_id = 7, .offset = (live * 64 - 1) * stride }).?;
+            try std.testing.expectEqualStrings("data", newest.bytes());
+            newest.release();
+        }
+    }
+}
+
+test "block cache: file invalidation rebuilds index without allocating or moving pinned entries" {
+    var failing = std.testing.FailingAllocator.init(std.testing.allocator, .{});
+    var cache = Shard.init(failing.allocator(), .{ .backend = std.testing.io }, 1024);
+    defer cache.deinit();
+    var pinned = try cache.insertCopy(.{ .file_id = 7, .offset = 0 }, "held");
+    const pinned_entry = pinned.entry;
+    for (1..129) |index| {
+        var handle = try cache.insertCopy(.{ .file_id = 7, .offset = index * 4120 }, "data");
+        handle.release();
+    }
+    failing.fail_index = failing.alloc_index;
+    cache.invalidateFile(7);
+    try std.testing.expect(!failing.has_induced_failure);
+    try std.testing.expectEqual(@as(usize, 1), cache.map.count());
+    try std.testing.expectEqual(@as(usize, 4), cache.used);
+    try std.testing.expectEqual(pinned_entry, pinned.entry);
+    try std.testing.expectEqualStrings("held", pinned.bytes());
+    var duplicate = cache.acquire(.{ .file_id = 7, .offset = 0 }).?;
+    try std.testing.expectEqual(pinned_entry, duplicate.entry);
+    duplicate.release();
+    pinned.release();
+    cache.invalidateFile(7);
+    try std.testing.expect(!failing.has_induced_failure);
+    try std.testing.expectEqual(@as(usize, 0), cache.map.count());
+    try std.testing.expectEqual(@as(usize, 0), cache.used);
+}
 
 /// Independently locked byte-budgeted LRUs. Keep this object at a stable
 /// address while any returned handle exists. Hashing never depends on padding.
