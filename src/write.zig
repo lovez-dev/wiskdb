@@ -370,10 +370,15 @@ fn writeUnqueued(db: *Db, ops: []const Op, prepared_checksums: ?[]const u32) !vo
                     if (size > 65536 - bytes) {
                         break;
                     }
+                    checksums[end] = if (prepared_checksums) |values|
+                        values[end]
+                    else
+                        crc.crc32(p.value);
                     records[end - start] = .{
                         .seq = first + end,
                         .key = p.key,
                         .value = p.value,
+                        .value_crc = checksums[end],
                     };
                     bytes += size;
                 }
@@ -413,7 +418,12 @@ fn writeUnqueued(db: *Db, ops: []const Op, prepared_checksums: ?[]const u32) !vo
             &checksums[i],
             grouped,
             &registered_vlog,
-            if (prepared_checksums) |values| values[i] else null,
+            if (grouped)
+                checksums[i]
+            else if (prepared_checksums) |values|
+                values[i]
+            else
+                null,
             wal_covers_values,
         );
     }
@@ -731,6 +741,89 @@ test "write mirror: inline boundaries own bytes and external values keep only po
         const actual = (try db.get(key)) orelse return error.TestUnexpectedResult;
         defer db.allocator.free(actual);
         try std.testing.expectEqualSlices(u8, expected[0..len], actual);
+    }
+}
+
+test "grouped VLog: queued prepared checksums and full-value WAL survive recovery" {
+    const allocator = std.testing.allocator;
+    const io = Io{ .backend = std.testing.io };
+    const Worker = struct {
+        db: *Db,
+        key: [8]u8,
+        value: [4096]u8,
+        failure: ?anyerror = null,
+
+        fn run(self: *@This()) void {
+            self.db.put(&self.key, &self.value) catch |err| {
+                self.failure = err;
+            };
+        }
+    };
+    var tmp = std.testing.tmpDir(.{ .iterate = true });
+    defer tmp.cleanup();
+    var workers: [4]Worker = undefined;
+    {
+        var db = try Db.open(allocator, io, tmp.dir, .{
+            .durability = .sync,
+            .automatic_gc = false,
+        });
+        defer db.deinit();
+        var threads: [workers.len]std.Thread = undefined;
+        var started: usize = 0;
+        db.write_mutex.lockUncancelable(io);
+        var locked = true;
+        defer {
+            if (locked) db.write_mutex.unlock(io);
+            for (threads[0..started]) |thread| thread.join();
+        }
+
+        const timer = std.Io.Clock.awake.now(io.backend);
+        for (&workers, 0..) |*worker, index| {
+            worker.* = .{ .db = &db, .key = undefined, .value = undefined };
+            coding.putU64(&worker.key, index);
+            for (&worker.value, 0..) |*byte, offset| {
+                byte.* = @truncate(offset *% 17 +% index *% 31);
+            }
+            threads[index] = try std.Thread.spawn(.{}, Worker.run, .{worker});
+            started += 1;
+            while (db.writeStats().requests != index + 1) {
+                if (timer.untilNow(io.backend, .awake).nanoseconds > 5 * std.time.ns_per_s) {
+                    return error.WriterQueueDidNotFill;
+                }
+                try std.Io.sleep(io.backend, .fromMicroseconds(100), .awake);
+            }
+        }
+        db.write_mutex.unlock(io);
+        locked = false;
+        for (threads[0..started]) |thread| thread.join();
+        started = 0;
+        try std.testing.expect(db.writeStats().max_group_requests > 1);
+        for (&workers) |*worker| {
+            if (worker.failure) |err| return err;
+            try expectBatch(&db, &.{.{ .put = .{
+                .key = &worker.key,
+                .value = &worker.value,
+            } }});
+        }
+        try std.testing.expectEqual(@as(u64, workers.len), db.durable_seq.load(.acquire));
+
+        // Keep the full-value WAL instead of publishing SSTs, exercising replay.
+        db.worker.waitIdle();
+        db.write_mutex.lockUncancelable(io);
+        db.background_error = error.WriteFailed;
+        db.write_mutex.unlock(io);
+        try std.testing.expectError(error.WriteFailed, db.close());
+    }
+    var reopened = try Db.open(allocator, io, tmp.dir, .{
+        .durability = .sync,
+        .automatic_gc = false,
+    });
+    defer reopened.deinit();
+    for (&workers) |*worker| {
+        try expectBatch(&reopened, &.{.{ .put = .{
+            .key = &worker.key,
+            .value = &worker.value,
+        } }});
     }
 }
 
