@@ -49,7 +49,7 @@ jobs:
           mkdir -p out/vlog-pages-adaptive-open
           git rev-parse HEAD > out/vlog-pages-adaptive-open/commit.txt
           git status --porcelain > out/vlog-pages-adaptive-open/worktree.txt
-          sha256sum src/cache/block_cache.zig src/vlog/reader.zig > out/vlog-pages-adaptive-open/source-before.sha256
+          sha256sum src/cache/block_cache.zig src/db.zig src/vlog/manager.zig src/vlog/reader.zig > out/vlog-pages-adaptive-open/source-before.sha256
           zig version > out/vlog-pages-adaptive-open/zig-version.txt
         shell: bash
       - name: Format candidate sources remotely
@@ -69,9 +69,11 @@ jobs:
       - name: Verify source remained unchanged
         if: always()
         run: |
-          sha256sum src/cache/block_cache.zig src/vlog/reader.zig > out/vlog-pages-adaptive-open/source-after.sha256
+          sha256sum src/cache/block_cache.zig src/db.zig src/vlog/manager.zig src/vlog/reader.zig > out/vlog-pages-adaptive-open/source-after.sha256
           git diff --stat > out/vlog-pages-adaptive-open/source-diff.txt
           git diff --check
+          diff -u out/vlog-pages-adaptive-open/source-before.sha256 out/vlog-pages-adaptive-open/source-after.sha256
+          git diff --exit-code -- src build.zig build.zig.zon
         shell: bash
       - name: Retain validation evidence
         if: always()

@@ -993,6 +993,92 @@ test "block cache checked pages: concurrent validation pins survive eviction and
         fn check(self: *@This()) !void {
             while (!self.start.load(.acquire)) std.atomic.spinLoopHint();
             for (0..64) |i| {
+                var held = try self.cache.loadVlogPage(
+                    .{
+                        .file_id = 9,
+                        .offset = vlog_page_namespace | @as(u64, (i % 2) * vlog_page_bytes),
+                    },
+                    self.file,
+                    self.io,
+                );
+                defer held.release();
+                var output: [5]u8 = undefined;
+                try std.testing.expectEqualStrings("value", try held.readValue(
+                    0,
+                    "key",
+                    5,
+                    .{ .buffer = &output },
+                ));
+                // Starts 0 and 48 share one bitmap byte; atomic ORs must retain both.
+                try std.testing.expectEqualStrings("other", try held.readValue(
+                    48,
+                    "two",
+                    5,
+                    .{ .buffer = &output },
+                ));
+                self.cache.invalidateFile(9);
+                var raw = try self.cache.insertCopy(.{ .file_id = 10, .offset = i }, "evict");
+                raw.release();
+                try std.testing.expectEqualStrings("value", try held.readValue(
+                    0,
+                    "key",
+                    5,
+                    .{ .buffer = &output },
+                ));
+            }
+        }
+    };
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const io = Io{ .backend = std.testing.io };
+    const file = try tmp.dir.createFile(io.backend, "page", .{ .read = true });
+    defer file.close(io.backend);
+    var page: [vlog_page_bytes]u8 = @splat(0);
+    _ = testVlogRecord(1, "key", "value", &page);
+    _ = testVlogRecord(2, "two", "other", page[48..]);
+    try disk.pwriteAll(file, io, &page, 0);
+    try disk.pwriteAll(file, io, &page, vlog_page_bytes);
+    var cache = BlockCache.init(std.testing.allocator, io, vlog_page_allocation_bytes);
+    defer cache.deinit();
+    var start = std.atomic.Value(bool).init(false);
+    var contexts: [4]Context = undefined;
+    var threads: [4]std.Thread = undefined;
+    var started: usize = 0;
+    {
+        defer {
+            start.store(true, .release);
+            for (threads[0..started]) |thread| thread.join();
+        }
+        for (&contexts, 0..) |*context, i| {
+            context.* = .{ .cache = &cache, .file = file, .io = io, .start = &start };
+            threads[i] = try std.Thread.spawn(.{}, Context.run, .{context});
+            started += 1;
+        }
+    }
+    for (contexts) |context| if (context.failure) |err| return err;
+    cache.invalidateFile(9);
+    cache.invalidateFile(10);
+    try std.testing.expectEqual(@as(usize, 0), cache.stats().bytes);
+    try std.testing.expect(cache.stats().evictions > 0);
+}
+
+test "block cache mixed checked pages: concurrent validation pins survive eviction and invalidation" {
+    const Context = struct {
+        cache: *BlockCache,
+        file: disk.File,
+        io: Io,
+        start: *std.atomic.Value(bool),
+        failure: ?anyerror = null,
+
+        fn run(self: *@This()) void {
+            self.check() catch |err| {
+                self.failure = err;
+            };
+        }
+
+        fn check(self: *@This()) !void {
+            while (!self.start.load(.acquire)) std.atomic.spinLoopHint();
+            for (0..64) |i| {
                 const size: usize = if (i % 2 == 0) vlog_small_page_bytes else vlog_page_bytes;
                 var held = try self.cache.loadVlogPageSized(
                     .{
@@ -1786,7 +1872,7 @@ pub const BlockCache = struct {
     /// Effective total byte budget after shard rounding, immutable after initialization.
     pub fn capacityBytes(self: *const BlockCache) usize {
         var total: usize = 0;
-        for (self.shards[0..self.shard_count]) |shard| total += shard.capacity;
+        for (self.shards[0..self.shard_count]) |*shard| total += shard.capacity;
         return total;
     }
     fn shardIndex(self: *const BlockCache, key: Key) usize {
