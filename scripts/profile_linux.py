@@ -56,7 +56,8 @@ for durability, count in [("async", 65536), ("sync", 4096)]:
     markers = {}
     for phase, boundary, timestamp in re.findall(
             r"PROFILE (readrandom|scan100) (start|end) (\d+\.\+?\d+)", stderr):
-        markers.setdefault(phase, {})[boundary] = timestamp.replace("+", "")
+        seconds, nanoseconds = timestamp.replace("+", "").split(".")
+        markers.setdefault(phase, {})[boundary] = seconds + "." + nanoseconds.zfill(9)
     assert len(markers) == 2 and all(len(x) == 2 for x in markers.values()), stderr
     (output / (label + "-windows.json")).write_text(json.dumps(markers, indent=2) + "\n")
     for phase, window in markers.items():
