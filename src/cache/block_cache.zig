@@ -1,5 +1,5 @@
-//! Byte-budgeted cache of immutable SST blocks, VLog records, and raw VLog pages.
-//! Raw pages require per-record validation before exposing a requested value.
+//! Byte-budgeted cache of immutable SST blocks, VLog records, and VLog pages.
+//! Privately loaded pages track record validation; public raw pages revalidate.
 //! Shared concurrent use requires an allocator that supports concurrent calls.
 
 const std = @import("std");
@@ -7,15 +7,23 @@ const std = @import("std");
 const Io = @import("../io/io.zig").Io;
 const lp = @import("../util/lock_profile.zig");
 const vlog_format = @import("../vlog/format.zig");
+const disk = @import("../io/io.zig");
+const coding = @import("../util/coding.zig");
+const Target = @import("../util/read_target.zig").Target;
+
+pub const vlog_page_bytes = 65536;
+const vlog_page_bitmap_bytes = 1024;
+pub const vlog_page_allocation_bytes = vlog_page_bytes + vlog_page_bitmap_bytes;
+const vlog_page_namespace: u64 = 1 << 63;
 
 pub const Key = struct { file_id: u64, offset: u64 };
 
-// Domain is never supplied by raw public APIs. Both domains route by Key and
-// share the same shard LRU and retained-allocation budget.
+// Domains are private to this module. All route by Key and share the same
+// shard LRU and retained-allocation budget.
 const MapKey = struct {
     file_id: u64,
     offset: u64,
-    domain: enum { raw, verified_vlog },
+    domain: enum { raw, verified_vlog, checked_vlog_page },
 
     fn raw(key: Key) MapKey {
         return .{ .file_id = key.file_id, .offset = key.offset, .domain = .raw };
@@ -23,6 +31,10 @@ const MapKey = struct {
 
     fn verified(key: Key) MapKey {
         return .{ .file_id = key.file_id, .offset = key.offset, .domain = .verified_vlog };
+    }
+
+    fn checkedPage(key: Key) MapKey {
+        return .{ .file_id = key.file_id, .offset = key.offset, .domain = .checked_vlog_page };
     }
 };
 
@@ -40,6 +52,8 @@ const Entry = struct {
     data: []u8,
     allocation: []u8,
     data_allocator: std.mem.Allocator,
+    validation_checks: if (@import("builtin").is_test) std.atomic.Value(usize) else void =
+        if (@import("builtin").is_test) .init(0) else {},
     // New pins require the shard mutex. A release publishes the end of data
     // access; removal holds the mutex and observes zero with acquire ordering.
     // This prevents resurrection after detachment while releases stay lock-free.
@@ -108,9 +122,96 @@ pub const VerifiedVlogHandle = struct {
     }
 };
 
+/// Pins a privately read immutable page. Each bit trusts only one aligned start,
+/// after complete record CRC and request identity validation. Raw public APIs
+/// cannot construct this domain or access its mutable validation bitmap.
+pub const CheckedVlogPageHandle = struct {
+    pin: *opaque {},
+
+    fn fromHandle(held: Handle) CheckedVlogPageHandle {
+        return .{ .pin = @ptrCast(held.entry) };
+    }
+
+    fn pinnedEntry(self: CheckedVlogPageHandle) *Entry {
+        return @ptrCast(@alignCast(self.pin));
+    }
+
+    pub fn readValue(
+        self: CheckedVlogPageHandle,
+        start: usize,
+        expected_key: []const u8,
+        value_len: usize,
+        target: Target,
+    ) ![]const u8 {
+        if (start >= vlog_page_bytes or start % vlog_format.entry_align != 0) {
+            return error.VLogCorrupted;
+        }
+        const remaining = vlog_page_bytes - start;
+        const payload_len = std.math.add(usize, expected_key.len, value_len) catch
+            return error.VLogCorrupted;
+        const length = std.math.add(
+            usize,
+            payload_len,
+            vlog_format.header_len + vlog_format.crc_len,
+        ) catch return error.VLogCorrupted;
+        if (length > remaining) return error.VLogCorrupted;
+        const pinned = self.pinnedEntry();
+        const bytes = pinned.data[start..][0..length];
+        const index = start / vlog_format.entry_align;
+        const mask: u8 = @as(u8, 1) << @as(u3, @intCast(index % 8));
+        comptime {
+            std.debug.assert(@sizeOf(std.atomic.Value(u8)) == 1);
+            std.debug.assert(@alignOf(std.atomic.Value(u8)) == 1);
+        }
+        const bit: *std.atomic.Value(u8) = @ptrCast(
+            &pinned.allocation[vlog_page_bytes + index / 8],
+        );
+        if (bit.load(.acquire) & mask == 0) {
+            if (comptime @import("builtin").is_test) {
+                _ = pinned.validation_checks.fetchAdd(1, .monotonic);
+            }
+            const decoded = try vlog_format.decodeRecord(bytes);
+            if (decoded.value.len != value_len or
+                !std.mem.eql(u8, decoded.key, expected_key))
+            {
+                return error.VLogCorrupted;
+            }
+            _ = bit.fetchOr(mask, .release);
+            return target.copy(decoded.value);
+        }
+
+        // The immutable header was validated at this exact start, not a neighbor.
+        // Rebind every request before allocation, including a changed extent.
+        const key_len = coding.getU32(bytes[24..28]);
+        const actual_value_len = coding.getU32(bytes[28..32]);
+        if (key_len != expected_key.len or actual_value_len != value_len) {
+            return error.VLogCorrupted;
+        }
+        const key_end = vlog_format.header_len + expected_key.len;
+        if (!std.mem.eql(u8, bytes[vlog_format.header_len..key_end], expected_key)) {
+            return error.VLogCorrupted;
+        }
+        return target.copy(bytes[key_end..][0..value_len]);
+    }
+
+    /// Test-only instrumentation; it does not exist in production entry storage.
+    pub fn testValidationChecks(self: CheckedVlogPageHandle) usize {
+        if (comptime !@import("builtin").is_test) @compileError("test-only counter");
+        return self.pinnedEntry().validation_checks.load(.monotonic);
+    }
+
+    pub fn release(self: *CheckedVlogPageHandle) void {
+        const previous = self.pinnedEntry().refs.fetchSub(1, .release);
+        // Reclamation may happen immediately; no access follows the decrement.
+        std.debug.assert(previous > 0);
+        self.* = undefined;
+    }
+};
+
 pub const VlogHandle = union(enum) {
     raw: Handle,
     verified: VerifiedVlogHandle,
+    checked_page: CheckedVlogPageHandle,
     page: Handle,
 
     pub fn release(self: *VlogHandle) void {
@@ -119,6 +220,354 @@ pub const VlogHandle = union(enum) {
         }
     }
 };
+
+test "block cache checked pages: private domains isolate raw aliases and validate each start" {
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const io = Io{ .backend = std.testing.io };
+    const file = try tmp.dir.createFile(io.backend, "page", .{ .read = true });
+    defer file.close(io.backend);
+    var page: [vlog_page_bytes]u8 = @splat(0);
+    var outer_value: [256]u8 = @splat(0);
+    _ = testVlogRecord(2, "n", "v", outer_value[25..]);
+    _ = testVlogRecord(1, "key", &outer_value, &page);
+    _ = testVlogRecord(3, "bad", "broken", page[512..]);
+    page[512 + vlog_format.header_len + 3] ^= 1;
+    _ = testVlogRecord(4, "two", "second", page[1024..]);
+    try disk.pwriteAll(file, io, &page, 0);
+    var cache = BlockCache.init(std.testing.allocator, io, vlog_page_allocation_bytes * 2);
+    defer cache.deinit();
+    const key = Key{ .file_id = 7, .offset = vlog_page_namespace };
+    var raw = try cache.insertCopy(key, &page);
+    var loaded = try cache.loadVlogPage(key, file, io);
+    defer loaded.release();
+    const pinned = loaded.pinnedEntry();
+    try std.testing.expectEqual(@as(usize, vlog_page_bytes), pinned.data.len);
+    try std.testing.expectEqual(@as(usize, vlog_page_allocation_bytes), pinned.allocation.len);
+    try std.testing.expectEqual(@as(usize, 0), pinned.validation_checks.load(.monotonic));
+    // Mutable external aliases remain raw and cannot expose the private bitmap.
+    @constCast(raw.bytes())[vlog_format.header_len + 3] ^= 1;
+    raw.release();
+    var selected = cache.acquireVlog(.{ .file_id = 7, .offset = 0 }, key).?;
+    try std.testing.expectEqual(.checked_page, std.meta.activeTag(selected));
+    selected.release();
+    raw = cache.acquire(key).?;
+    try std.testing.expectEqual(.raw, raw.entry.key.domain);
+    raw.release();
+    var output: [256]u8 = undefined;
+    _ = try loaded.readValue(0, "key", 256, .{ .buffer = &output });
+    _ = try loaded.readValue(0, "key", 256, .{ .buffer = &output });
+    try std.testing.expectEqualSlices(u8, &outer_value, &output);
+    try std.testing.expectEqual(@as(usize, 1), pinned.validation_checks.load(.monotonic));
+    // Even a valid nested record must establish its own start bit.
+    try std.testing.expectEqualStrings("v", try loaded.readValue(64, "n", 1, .{ .buffer = &output }));
+    try std.testing.expectEqual(@as(usize, 2), pinned.validation_checks.load(.monotonic));
+    for (0..2) |_| {
+        try std.testing.expectError(error.VLogCorrupted, loaded.readValue(
+            512,
+            "bad",
+            6,
+            .{ .buffer = &output },
+        ));
+    }
+    try std.testing.expectEqual(@as(usize, 4), pinned.validation_checks.load(.monotonic));
+    try std.testing.expectEqualStrings("second", try loaded.readValue(
+        1024,
+        "two",
+        6,
+        .{ .buffer = &output },
+    ));
+    try std.testing.expectEqual(@as(usize, 5), pinned.validation_checks.load(.monotonic));
+}
+
+test "block cache checked pages: identity and range checks precede allocation on trusted hits" {
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const io = Io{ .backend = std.testing.io };
+    const file = try tmp.dir.createFile(io.backend, "page", .{ .read = true });
+    defer file.close(io.backend);
+    var page: [vlog_page_bytes]u8 = @splat(0);
+    _ = testVlogRecord(1, "key", "value", &page);
+    _ = testVlogRecord(2, "other", "second", page[64..]);
+    try disk.pwriteAll(file, io, &page, 0);
+    var cache = BlockCache.init(std.testing.allocator, io, vlog_page_allocation_bytes);
+    defer cache.deinit();
+    var held = try cache.loadVlogPage(.{ .file_id = 1, .offset = vlog_page_namespace }, file, io);
+    defer held.release();
+    var output: [5]u8 = undefined;
+    _ = try held.readValue(0, "key", 5, .{ .buffer = &output });
+    var failing = std.testing.FailingAllocator.init(std.testing.allocator, .{ .fail_index = 0 });
+    for ([_]usize{ 0, 4, 6, std.math.maxInt(usize) }) |length| {
+        try std.testing.expectError(error.VLogCorrupted, held.readValue(
+            0,
+            "key",
+            length,
+            .{ .allocator = failing.allocator() },
+        ));
+    }
+    for ([_][]const u8{ "bad", "", "longer" }) |key| {
+        try std.testing.expectError(error.VLogCorrupted, held.readValue(
+            0,
+            key,
+            5,
+            .{ .allocator = failing.allocator() },
+        ));
+    }
+    for ([_]usize{ 1, vlog_page_bytes - 8, vlog_page_bytes, std.math.maxInt(usize) }) |start| {
+        try std.testing.expectError(error.VLogCorrupted, held.readValue(
+            start,
+            "key",
+            5,
+            .{ .allocator = failing.allocator() },
+        ));
+    }
+    try std.testing.expect(!failing.has_induced_failure);
+    try std.testing.expectError(error.OutOfMemory, held.readValue(
+        64,
+        "other",
+        6,
+        .{ .allocator = failing.allocator() },
+    ));
+    try std.testing.expect(failing.has_induced_failure);
+    const checks = held.pinnedEntry().validation_checks.load(.monotonic);
+    var larger: [6]u8 = undefined;
+    try std.testing.expectEqualStrings("second", try held.readValue(
+        64,
+        "other",
+        6,
+        .{ .buffer = &larger },
+    ));
+    try std.testing.expectEqual(checks, held.pinnedEntry().validation_checks.load(.monotonic));
+    try std.testing.expectError(error.BufferTooSmall, held.readValue(
+        64,
+        "other",
+        6,
+        .{ .buffer = &output },
+    ));
+}
+
+test "block cache checked pages: duplicate loads retain winner bitmap and shared allocation budget" {
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const io = Io{ .backend = std.testing.io };
+    const file = try tmp.dir.createFile(io.backend, "page", .{ .read = true });
+    defer file.close(io.backend);
+    var page: [vlog_page_bytes]u8 = @splat(0);
+    _ = testVlogRecord(1, "key", "value", &page);
+    _ = testVlogRecord(2, "next", "second", page[64..]);
+    try disk.pwriteAll(file, io, &page, 0);
+    var cache = BlockCache.init(std.testing.allocator, io, vlog_page_allocation_bytes);
+    defer cache.deinit();
+    const key = Key{ .file_id = 9, .offset = vlog_page_namespace };
+    try std.testing.expect(!cache.canStore(key, vlog_page_allocation_bytes + 1));
+    var held = try cache.loadVlogPage(key, file, io);
+    var output: [6]u8 = undefined;
+    _ = try held.readValue(0, "key", 5, .{ .buffer = &output });
+    const winner = held.pinnedEntry();
+    var duplicate = try cache.loadVlogPage(key, file, io);
+    try std.testing.expectEqual(winner, duplicate.pinnedEntry());
+    try std.testing.expectEqual(@as(usize, 1), winner.validation_checks.load(.monotonic));
+    _ = try duplicate.readValue(0, "key", 5, .{ .buffer = &output });
+    _ = try duplicate.readValue(64, "next", 6, .{ .buffer = &output });
+    try std.testing.expectEqual(@as(usize, 2), winner.validation_checks.load(.monotonic));
+    try std.testing.expectEqual(@as(usize, vlog_page_allocation_bytes), cache.stats().bytes);
+    duplicate.release();
+    // File invalidation cannot reclaim the still-pinned private page.
+    cache.invalidateFile(9);
+    try std.testing.expectEqual(@as(usize, vlog_page_allocation_bytes), cache.stats().bytes);
+    held.release();
+    cache.invalidateFile(9);
+    try std.testing.expectEqual(@as(usize, 0), cache.stats().bytes);
+    var fresh = try cache.loadVlogPage(key, file, io);
+    try std.testing.expectEqual(@as(usize, 0), fresh.pinnedEntry().validation_checks.load(.monotonic));
+    fresh.release();
+    // A regular raw insertion competes for the same retained-allocation budget.
+    var raw = try cache.insertCopy(.{ .file_id = 10, .offset = 0 }, "raw");
+    raw.release();
+    try std.testing.expectEqual(@as(usize, 3), cache.stats().bytes);
+    try std.testing.expect(cache.acquireVlog(.{ .file_id = 9, .offset = 0 }, key) == null);
+}
+
+test "block cache checked pages: admission validates namespace and frees failed private reads" {
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const io = Io{ .backend = std.testing.io };
+    const file = try tmp.dir.createFile(io.backend, "page", .{ .read = true });
+    defer file.close(io.backend);
+    var failing = std.testing.FailingAllocator.init(std.testing.allocator, .{ .fail_index = 0 });
+    var empty = BlockCache.init(failing.allocator(), io, vlog_page_allocation_bytes);
+    defer empty.deinit();
+    for ([_]u64{ 0, vlog_page_namespace | 8, vlog_page_namespace | (@as(u64, 1) << 32) }) |offset| {
+        try std.testing.expectError(error.VLogCorrupted, empty.loadVlogPage(
+            .{ .file_id = 1, .offset = offset },
+            file,
+            io,
+        ));
+    }
+    try std.testing.expect(!failing.has_induced_failure);
+    const key = Key{ .file_id = 1, .offset = vlog_page_namespace };
+    var page: [vlog_page_bytes]u8 = @splat(0);
+    _ = testVlogRecord(1, "key", "value", &page);
+    var short_cache = BlockCache.init(std.testing.allocator, io, vlog_page_allocation_bytes);
+    defer short_cache.deinit();
+    try std.testing.expectError(error.UnexpectedEof, short_cache.loadVlogPage(key, file, io));
+    try std.testing.expectEqual(@as(usize, 0), short_cache.stats().bytes);
+    try disk.pwriteAll(file, io, &page, 0);
+    for (0..5) |fail_index| {
+        var oom = std.testing.FailingAllocator.init(std.testing.allocator, .{ .fail_index = fail_index });
+        var cache = BlockCache.init(oom.allocator(), io, vlog_page_allocation_bytes);
+        defer cache.deinit();
+        if (cache.loadVlogPage(key, file, io)) |loaded| {
+            var held = loaded;
+            held.release();
+        } else |err| {
+            try std.testing.expectEqual(error.OutOfMemory, err);
+            try std.testing.expectEqual(@as(usize, 0), cache.stats().bytes);
+        }
+    }
+}
+
+test "block cache checked pages: concurrent validation pins survive eviction and invalidation" {
+    const Context = struct {
+        cache: *BlockCache,
+        file: disk.File,
+        io: Io,
+        start: *std.atomic.Value(bool),
+        failure: ?anyerror = null,
+
+        fn run(self: *@This()) void {
+            self.check() catch |err| {
+                self.failure = err;
+            };
+        }
+
+        fn check(self: *@This()) !void {
+            while (!self.start.load(.acquire)) std.atomic.spinLoopHint();
+            for (0..64) |i| {
+                var held = try self.cache.loadVlogPage(
+                    .{ .file_id = 9, .offset = vlog_page_namespace },
+                    self.file,
+                    self.io,
+                );
+                defer held.release();
+                var output: [5]u8 = undefined;
+                try std.testing.expectEqualStrings("value", try held.readValue(
+                    0,
+                    "key",
+                    5,
+                    .{ .buffer = &output },
+                ));
+                // Starts 0 and 48 share one bitmap byte; atomic ORs must retain both.
+                try std.testing.expectEqualStrings("other", try held.readValue(
+                    48,
+                    "two",
+                    5,
+                    .{ .buffer = &output },
+                ));
+                self.cache.invalidateFile(9);
+                var raw = try self.cache.insertCopy(.{ .file_id = 10, .offset = i }, "evict");
+                raw.release();
+                try std.testing.expectEqualStrings("value", try held.readValue(
+                    0,
+                    "key",
+                    5,
+                    .{ .buffer = &output },
+                ));
+            }
+        }
+    };
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const io = Io{ .backend = std.testing.io };
+    const file = try tmp.dir.createFile(io.backend, "page", .{ .read = true });
+    defer file.close(io.backend);
+    var page: [vlog_page_bytes]u8 = @splat(0);
+    _ = testVlogRecord(1, "key", "value", &page);
+    _ = testVlogRecord(2, "two", "other", page[48..]);
+    try disk.pwriteAll(file, io, &page, 0);
+    var cache = BlockCache.init(std.testing.allocator, io, vlog_page_allocation_bytes);
+    defer cache.deinit();
+    var start = std.atomic.Value(bool).init(false);
+    var contexts: [4]Context = undefined;
+    var threads: [4]std.Thread = undefined;
+    var started: usize = 0;
+    {
+        defer {
+            start.store(true, .release);
+            for (threads[0..started]) |thread| thread.join();
+        }
+        for (&contexts, 0..) |*context, i| {
+            context.* = .{ .cache = &cache, .file = file, .io = io, .start = &start };
+            threads[i] = try std.Thread.spawn(.{}, Context.run, .{context});
+            started += 1;
+        }
+    }
+    for (contexts) |context| if (context.failure) |err| return err;
+    cache.invalidateFile(9);
+    cache.invalidateFile(10);
+    try std.testing.expectEqual(@as(usize, 0), cache.stats().bytes);
+    try std.testing.expect(cache.stats().evictions > 0);
+}
+
+test "block cache checked pages: sharded choices preserve priority lock and hit accounting" {
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const io = Io{ .backend = std.testing.io };
+    const file = try tmp.dir.createFile(io.backend, "page", .{ .read = true });
+    defer file.close(io.backend);
+    var bytes: [vlog_page_bytes]u8 = @splat(0);
+    _ = testVlogRecord(1, "key", "value", &bytes);
+    try disk.pwriteAll(file, io, &bytes, 0);
+    for ([_]usize{ 1, 4 }) |count| {
+        var cache = BlockCache.initSharded(
+            std.testing.allocator,
+            io,
+            vlog_page_allocation_bytes * count * 2,
+            count,
+        );
+        defer cache.deinit();
+        cache.enableProfiling(true);
+        const key = Key{ .file_id = 1, .offset = 0 };
+        for ([_]bool{ false, true }) |different| {
+            if (different and count == 1) continue;
+            var page_key = Key{ .file_id = 1, .offset = vlog_page_namespace };
+            while ((cache.shardIndex(key) != cache.shardIndex(page_key)) != different) {
+                page_key.file_id += 1;
+            }
+            var loaded = try cache.loadVlogPage(page_key, file, io);
+            loaded.release();
+            var raw_page = try cache.insertCopy(page_key, &bytes);
+            raw_page.release();
+            const before = cache.stats();
+            const locks = cache.profiles().lookup.acquisitions;
+            var choice = cache.acquireVlog(key, page_key).?;
+            try std.testing.expectEqual(.checked_page, std.meta.activeTag(choice));
+            choice.release();
+            try std.testing.expectEqual(before.hits + 1, cache.stats().hits);
+            try std.testing.expectEqual(before.misses + 1, cache.stats().misses);
+            try std.testing.expectEqual(
+                locks + @as(u64, if (different) 2 else 1),
+                cache.profiles().lookup.acquisitions,
+            );
+            var raw_record = try cache.insertCopy(key, "raw");
+            raw_record.release();
+            choice = cache.acquireVlog(key, page_key).?;
+            try std.testing.expectEqual(.raw, std.meta.activeTag(choice));
+            choice.release();
+            var storage: [64]u8 = undefined;
+            var verified = try cache.insertVerifiedVlogCopy(
+                key,
+                testVlogRecord(1, "key", "value", &storage),
+            );
+            verified.release();
+            choice = cache.acquireVlog(key, page_key).?;
+            try std.testing.expectEqual(.verified, std.meta.activeTag(choice));
+            choice.release();
+            cache.invalidateFile(key.file_id);
+            cache.invalidateFile(page_key.file_id);
+        }
+    }
+}
 
 fn testVlogRecord(seq: u64, key: []const u8, value: []const u8, out: []u8) []u8 {
     var header: [vlog_format.header_len]u8 = undefined;
@@ -758,7 +1207,7 @@ pub const BlockCache = struct {
         return self.shards[self.shardIndex(key)].acquire(key);
     }
 
-    /// Verified records take priority over raw records and optional raw pages.
+    /// Verified records take priority over raw records, checked pages and raw pages.
     /// Same-shard choices share one lock; no two shard locks are held together.
     pub fn acquireVlog(self: *BlockCache, key: Key, page: ?Key) ?VlogHandle {
         const shard = &self.shards[self.shardIndex(key)];
@@ -771,15 +1220,57 @@ pub const BlockCache = struct {
             if (shard.acquireDomainLocked(.raw(key), true)) |held| return .{ .raw = held };
             if (page) |page_key| {
                 if (self.shardIndex(page_key) == self.shardIndex(key)) {
-                    if (shard.acquireLocked(page_key)) |held| return .{ .page = held };
-                    return null;
+                    return acquireVlogPageLocked(shard, page_key);
                 }
             }
         }
         if (page) |page_key| {
-            if (self.acquire(page_key)) |held| return .{ .page = held };
+            const page_shard = &self.shards[self.shardIndex(page_key)];
+            var guard = page_shard.lookup_profile.lock(&page_shard.mutex, page_shard.io);
+            defer guard.unlock();
+            return acquireVlogPageLocked(page_shard, page_key);
         }
         return null;
+    }
+
+    fn acquireVlogPageLocked(shard: *Shard, key: Key) ?VlogHandle {
+        if (shard.acquireDomainLocked(.checkedPage(key), false)) |held| {
+            return .{ .checked_page = .fromHandle(held) };
+        }
+        if (shard.acquireLocked(key)) |held| return .{ .page = held };
+        return null;
+    }
+
+    /// Read a complete immutable VLog page into cache-owned memory. Callers must
+    /// prove the page is fully written and will never change (not an active tail).
+    /// No external bytes enter this domain. Its trailing atomic bitmap belongs
+    /// to the same allocation and budget; duplicate losers never transfer bits.
+    pub fn loadVlogPage(
+        self: *BlockCache,
+        key: Key,
+        file: disk.File,
+        io: Io,
+    ) !CheckedVlogPageHandle {
+        const offset = key.offset & ~vlog_page_namespace;
+        if (key.offset & vlog_page_namespace == 0 or
+            offset % vlog_page_bytes != 0 or offset > std.math.maxInt(u32))
+        {
+            return error.VLogCorrupted;
+        }
+        const shard = &self.shards[self.shardIndex(key)];
+        const allocation = try shard.allocator.alloc(u8, vlog_page_allocation_bytes);
+        var transferred = false;
+        defer if (!transferred) shard.allocator.free(allocation);
+        const page = allocation[0..vlog_page_bytes];
+        const got = try file.readPositionalAll(io.backend, page, offset);
+        if (got != page.len) return error.UnexpectedEof;
+        @memset(allocation[vlog_page_bytes..], 0);
+        transferred = true; // insertDomainOwned consumes both winners and losers.
+        return .fromHandle(try shard.insertDomainOwned(.checkedPage(key), .{
+            .data = page,
+            .allocation = allocation,
+            .allocator = shard.allocator,
+        }, null));
     }
 
     /// Copies a complete record into a private immutable allocation after verifying
