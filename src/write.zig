@@ -223,9 +223,10 @@ inline fn writeSingleOpLocked(db: *Db, op: Op, known_checksum: ?u32) !void {
         db.write_cond.broadcast(db.io);
     };
 
+    // Keep the same per-Db replay-bound retention policy as multi-operation writes.
     const batch = &db.wal_scratch;
     batch.clearRetainingCapacity();
-    defer if (batch.capacity > 1024 * 1024) {
+    defer if (batch.capacity > replay.replay_buf_len) {
         batch.deinit(db.internal_allocator);
         batch.* = .empty;
     };
@@ -388,10 +389,11 @@ fn writeUnqueued(db: *Db, ops: []const Op, prepared_checksums: ?[]const u32) !vo
     }
 
     // The write mutex makes scratch reuse safe and avoids per-put allocations.
-    // Release outlier batches so one large request cannot retain excess memory.
+    // Retain up to the replay bound (2 MiB per Db), including full-value sync batches.
+    // Release larger growth/outlier capacity on success or failure.
     const batch = &db.wal_scratch;
     batch.clearRetainingCapacity();
-    defer if (batch.capacity > 1024 * 1024) {
+    defer if (batch.capacity > replay.replay_buf_len) {
         batch.deinit(db.internal_allocator);
         batch.* = .empty;
     };
@@ -1053,6 +1055,126 @@ test "full-value WAL: durable watermark never bypasses VLog publication barriers
         });
         defer reopened.deinit();
         try expectBatch(&reopened, &.{.{ .put = .{ .key = "durable", .value = &value } }});
+    }
+}
+
+test "full-value WAL: replay-bounded scratch is reused and both batches recover" {
+    const allocator = std.testing.allocator;
+    const io = Io{ .backend = std.testing.io };
+    var tmp = std.testing.tmpDir(.{ .iterate = true });
+    defer tmp.cleanup();
+    var keys: [512][16]u8 = undefined;
+    for (&keys, 0..) |*key, index| {
+        coding.putU64(key[0..8], @intCast(index));
+        coding.putU64(key[8..16], @intCast(index));
+    }
+    const values = [2][4096]u8{ @splat('a'), @splat('b') };
+    var ops: [256]Op = undefined;
+    const encoded_len = 12 + ops.len * (28 + keys[0].len + values[0].len);
+    try std.testing.expect(encoded_len > 1024 * 1024);
+    try std.testing.expect(encoded_len <= replay.replay_buf_len);
+
+    {
+        var db = try Db.open(allocator, io, tmp.dir, .{
+            .durability = .sync,
+            .automatic_gc = false,
+            .write_buffer_size = 16 * 1024 * 1024,
+        });
+        defer db.deinit();
+        var retained_ptr: [*]u8 = undefined;
+        var retained_capacity: usize = 0;
+        for (0..2) |round| {
+            for (&ops, 0..) |*op, index| {
+                op.* = .{ .put = .{
+                    .key = &keys[round * ops.len + index],
+                    .value = &values[round],
+                } };
+            }
+            try writeBatch(&db, &ops);
+            try std.testing.expectEqual(encoded_len, db.wal_scratch.items.len);
+            try std.testing.expect(db.wal_scratch.capacity >= encoded_len);
+            try std.testing.expect(db.wal_scratch.capacity <= replay.replay_buf_len);
+            if (round == 0) {
+                retained_ptr = db.wal_scratch.items.ptr;
+                retained_capacity = db.wal_scratch.capacity;
+            } else {
+                try std.testing.expectEqual(retained_ptr, db.wal_scratch.items.ptr);
+                try std.testing.expectEqual(retained_capacity, db.wal_scratch.capacity);
+            }
+            try expectBatch(&db, &ops);
+        }
+        try db.put("marker", "after-batches");
+        try std.testing.expectEqual(retained_ptr, db.wal_scratch.items.ptr);
+        try std.testing.expectEqual(retained_capacity, db.wal_scratch.capacity);
+        try std.testing.expectEqual(@as(u64, 513), db.durable_seq.load(.acquire));
+
+        // Leave the synced WAL for recovery instead of publishing an SST on close.
+        db.worker.waitIdle();
+        db.write_mutex.lockUncancelable(io);
+        db.background_error = error.WriteFailed;
+        db.write_mutex.unlock(io);
+        try std.testing.expectError(error.WriteFailed, db.close());
+    }
+    var reopened = try Db.open(allocator, io, tmp.dir, .{
+        .durability = .sync,
+        .automatic_gc = false,
+    });
+    defer reopened.deinit();
+    for (0..2) |round| {
+        for (&ops, 0..) |*op, index| {
+            op.* = .{ .put = .{
+                .key = &keys[round * ops.len + index],
+                .value = &values[round],
+            } };
+        }
+        try expectBatch(&reopened, &ops);
+    }
+    try expectBatch(&reopened, &.{.{ .put = .{
+        .key = "marker",
+        .value = "after-batches",
+    } }});
+}
+
+test "WAL scratch: oversized encodings and failed growth release outlier capacity" {
+    const allocator = std.testing.allocator;
+    const io = Io{ .backend = std.testing.io };
+    const key = try allocator.alloc(u8, replay.replay_buf_len + 1);
+    defer allocator.free(key);
+    @memset(key, 'k');
+    for ([_]usize{ 1, 2 }) |count| {
+        var tmp = std.testing.tmpDir(.{ .iterate = true });
+        defer tmp.cleanup();
+        var db = try Db.open(allocator, io, tmp.dir, .{
+            .durability = .sync,
+            .automatic_gc = false,
+        });
+        defer db.deinit();
+        const ops = [_]Op{ .{ .del = key }, .{ .del = "also-unpublished" } };
+        const wal_end = db.wal.end;
+        try std.testing.expectError(error.BatchTooLarge, writeBatch(&db, ops[0..count]));
+        try std.testing.expectEqual(@as(usize, 0), db.wal_scratch.capacity);
+        db.worker.waitIdle();
+
+        // Seed an outlier so failed growth must free it without publishing a batch.
+        try db.wal_scratch.ensureTotalCapacityPrecise(db.internal_allocator, key.len);
+        const saved_allocator = db.internal_allocator;
+        var failing = std.testing.FailingAllocator.init(saved_allocator, .{
+            .fail_index = 0,
+            .resize_fail_index = 0,
+        });
+        {
+            db.internal_allocator = failing.allocator();
+            defer db.internal_allocator = saved_allocator;
+            try std.testing.expectError(error.OutOfMemory, writeBatch(&db, ops[0..count]));
+        }
+        try std.testing.expect(failing.has_induced_failure);
+        try std.testing.expectEqual(@as(usize, 0), db.wal_scratch.capacity);
+        try std.testing.expectEqual(wal_end, db.wal.end);
+        try std.testing.expectEqual(@as(u64, 0), db.last_seq.load(.acquire));
+        try std.testing.expectEqual(@as(u64, 0), db.durable_seq.load(.acquire));
+        try std.testing.expect(db.background_error == null);
+        try db.put("retry", "succeeds");
+        try expectBatch(&db, &.{.{ .put = .{ .key = "retry", .value = "succeeds" } }});
     }
 }
 
