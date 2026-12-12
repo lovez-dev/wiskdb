@@ -1,0 +1,101 @@
+name: Scan-only 16 KiB exact-base seven-pair A/B
+
+on:
+  push:
+    branches: [perf/scan-pages-16k]
+    paths:
+      - scripts/scan_pages_16k_ab.py
+      - .github/workflows/scan-pages-16k-ab.yml
+  workflow_dispatch:
+
+permissions:
+  contents: read
+  actions: read
+
+concurrency:
+  group: scan-pages-16k-ab
+  cancel-in-progress: false
+
+jobs:
+  diagnostic:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 90
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
+        with:
+          fetch-depth: 0
+      - name: Require exact-candidate correctness and wait for diagnostic revision validation
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          mkdir -p out/scan-pages-16k-ab
+          gh run view 49020104997 --repo lovez-dev/wiskdb --json status,conclusion,headSha,jobs,url > out/scan-pages-16k-ab/correctness-gate.json
+          python3 - <<'PY'
+          import json
+          import os
+          from pathlib import Path
+          import subprocess
+          import time
+          expected = {'linux-x64 (debug)', 'linux-x64-safe (safe)', 'linux-arm64 (debug)', 'macos-arm64 (debug)', 'windows-x64 (debug)', 'windows-x64-safe (safe)'}
+          original = json.loads(Path('out/scan-pages-16k-ab/correctness-gate.json').read_text())
+          assert original['headSha'] == 'b8c258ab0f371adc2e3f06e53c87db8bafe9432e'
+          def verified(run):
+              return (run['status'] == 'completed' and run['conclusion'] == 'success'
+                      and {job['name'] for job in run['jobs']} == expected
+                      and all(job['status'] == 'completed' and job['conclusion'] == 'success'
+                              for job in run['jobs']))
+          assert verified(original)
+          deadline = time.monotonic() + 2100
+          while time.monotonic() < deadline:
+              runs = json.loads(subprocess.check_output([
+                  'gh', 'run', 'list', '--repo', 'lovez-dev/wiskdb', '--commit', os.environ['GITHUB_SHA'],
+                  '--workflow', 'scan-pages-16k.yml', '--json', 'databaseId,status,conclusion']))
+              if runs:
+                  run = json.loads(subprocess.check_output([
+                      'gh', 'run', 'view', str(runs[0]['databaseId']), '--repo', 'lovez-dev/wiskdb',
+                      '--json', 'status,conclusion,headSha,jobs,url']))
+                  if run['status'] == 'completed':
+                      assert run['headSha'] == os.environ['GITHUB_SHA'] and verified(run), run
+                      Path('out/scan-pages-16k-ab/diagnostic-correctness-gate.json').write_text(json.dumps(run, indent=2) + '\n')
+                      break
+              time.sleep(20)
+          else:
+              raise RuntimeError('Exact diagnostic revision correctness did not finish successfully')
+          PY
+      - uses: mlugg/setup-zig@d1434d08867e3ee9daa34448df10607b98908d29
+        with:
+          version: 0.17.1
+      - name: Build and validate both exact production trees before timing
+        run: |
+          git worktree add ../scan-pages-16k-base 2bcfe64db67582583b132ec81d1b8078533e5f46
+          git diff 2bcfe64db67582583b132ec81d1b8078533e5f46 -- src build.zig build.zig.zon > out/scan-pages-16k-ab/source.diff
+          git diff --name-only 2bcfe64db67582583b132ec81d1b8078533e5f46 -- src build.zig build.zig.zon > out/scan-pages-16k-ab/source-files.txt
+          test "$(wc -l < out/scan-pages-16k-ab/source-files.txt)" -eq 3
+          git diff --exit-code b8c258ab0f371adc2e3f06e53c87db8bafe9432e -- src build.zig build.zig.zon benchmarks scripts/benchmark.py
+          git diff --exit-code 2bcfe64db67582583b132ec81d1b8078533e5f46 -- benchmarks scripts/benchmark.py build.zig build.zig.zon
+          sha256sum src/vlog/manager.zig src/vlog/reader.zig src/cache/block_cache.zig > out/scan-pages-16k-ab/candidate-sources.sha256
+          zig version > out/scan-pages-16k-ab/zig-version.txt
+          zig build test-bench -Doptimize=safe -j2 --summary all > out/scan-pages-16k-ab/candidate-selftest.log 2>&1
+          zig build bench -Doptimize=fast -j2 --summary all > out/scan-pages-16k-ab/candidate-build.log 2>&1
+          cp zig-out/bin/wiskdb-bench out/scan-pages-16k-ab/candidate
+          cd ../scan-pages-16k-base
+          zig build test-bench -Doptimize=safe -j2 --summary all > "$GITHUB_WORKSPACE/out/scan-pages-16k-ab/baseline-selftest.log" 2>&1
+          zig build bench -Doptimize=fast -j2 --summary all > "$GITHUB_WORKSPACE/out/scan-pages-16k-ab/baseline-build.log" 2>&1
+          cd "$GITHUB_WORKSPACE"
+          cp ../scan-pages-16k-base/zig-out/bin/wiskdb-bench out/scan-pages-16k-ab/baseline
+      - name: Execute seven balanced pairs and all original stages sequentially
+        run: python3 scripts/scan_pages_16k_ab.py
+      - name: Publish diagnostic summary
+        if: always()
+        run: |
+          if [ -f out/scan-pages-16k-ab/summary.md ]; then
+            cat out/scan-pages-16k-ab/summary.md >> "$GITHUB_STEP_SUMMARY"
+          fi
+      - name: Preserve complete diagnostic evidence
+        if: always()
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
+        with:
+          name: scan-pages-16k-ab-${{ github.sha }}
+          path: out/scan-pages-16k-ab
+          retention-days: 14
+          if-no-files-found: error
