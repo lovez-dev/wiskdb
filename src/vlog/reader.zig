@@ -77,6 +77,13 @@ pub const Reader = struct {
     const page_bytes = 64 * 1024;
     const page_namespace: u64 = 1 << 63;
 
+    /// Reserve the bitmap share of 64 KiB checked pages before comparing EOF.
+    /// Quotient/remainder arithmetic preserves floor(budget * 64 / 65) without
+    /// overflowing even when the shared cache budget is maxInt(usize).
+    fn checkedPageDataCapacity(budget: usize) usize {
+        return (budget / 65) * 64 + (budget % 65) * 64 / 65;
+    }
+
     pub fn open(
         allocator: std.mem.Allocator,
         dir: disk.Dir,
@@ -86,7 +93,7 @@ pub const Reader = struct {
         return openWithCacheBudget(allocator, dir, io, file_id, null);
     }
 
-    /// Geometry is fixed from actual open-time EOF and effective cache budget.
+    /// Geometry is fixed from actual open-time EOF and shared cache data capacity after bitmap overhead.
     /// This is an admission heuristic only: appended and crossing records retain
     /// exact-read fallback, and no post-open tail can become a trusted page.
     pub fn openWithCacheBudget(
@@ -101,7 +108,7 @@ pub const Reader = struct {
         const file = try dir.openFile(io.backend, name, .{ .mode = .read_only });
         errdefer file.close(io.backend);
         const extent = file.length(io.backend) catch 0;
-        const size: usize = if (cache_budget != null and extent >= cache_budget.?)
+        const size: usize = if (cache_budget != null and extent > checkedPageDataCapacity(cache_budget.?))
             @import("../cache/block_cache.zig").vlog_small_page_bytes
         else
             page_bytes;
@@ -1108,6 +1115,15 @@ test "reader adaptive pages: a scan cursor replaces same-offset pages across geo
     try std.testing.expectEqual(@as(usize, 0), cache.stats().bytes);
 }
 
+test "reader adaptive pages: bitmap-adjusted data capacity has exact overflow-safe boundaries" {
+    for ([_]usize{ 0, 1, 64, 65, 8319, 8320, 66560, 1 << 17, 64 << 20, std.math.maxInt(usize) }) |budget| {
+        const expected: usize = @intCast(@as(u128, budget) * 65536 / 66560);
+        try std.testing.expectEqual(expected, Reader.checkedPageDataCapacity(budget));
+    }
+    try std.testing.expectEqual(@as(usize, 129055), Reader.checkedPageDataCapacity(1 << 17));
+    try std.testing.expectEqual(@as(usize, 66076419), Reader.checkedPageDataCapacity(64 << 20));
+}
+
 test "reader adaptive pages: open extent selects below equal and above effective budget" {
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
@@ -1116,11 +1132,11 @@ test "reader adaptive pages: open extent selects below equal and above effective
     var writer = try @import("writer.zig").Writer.create(tmp.dir, io, 801, 1 << 20);
     defer writer.close(io);
     const budget: usize = 1 << 17;
-    for ([_]u64{ budget - 1, budget, budget + 1 }) |extent| {
+    for ([_]u64{ 129054, 129055, 129056, budget - 1, budget, budget + 1 }) |extent| {
         try writer.file.setLength(io.backend, extent);
         const holder = try Reader.openWithCacheBudget(a, tmp.dir, io, 801, budget);
         defer holder.release();
-        const size: usize = if (extent >= budget) 8192 else Reader.page_bytes;
+        const size: usize = if (extent > 129055) 8192 else Reader.page_bytes;
         try std.testing.expectEqual(size, holder.data.checked_page_bytes);
         try std.testing.expectEqual(extent & ~@as(u64, size - 1), holder.data.read_ahead_extent);
     }

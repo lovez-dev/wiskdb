@@ -854,34 +854,52 @@ test "manager scan: read errors retain only the scoped lease and deinit releases
     try std.testing.expect(!m.hasReader(p.file_id));
 }
 
-test "manager adaptive pages: real pre-write rotation stays below cache-sized threshold" {
+test "manager adaptive pages: actual rotated extents include bitmap cost at fixed cache budget" {
     const a = std.testing.allocator;
     const io = Io{ .backend = std.testing.io };
-    var tmp = std.testing.tmpDir(.{});
-    defer tmp.cleanup();
-    var m = try Manager.open(a, tmp.dir, io, 1, min_file_size);
-    defer m.close(io);
-    m.cache_budget = min_file_size;
+    const cache_budget: usize = 64 << 20;
     const value: [4096]u8 = @splat(0x61);
     const key = "0123456789abcdef";
-    const first = try m.append(io, 1, 0, key, &value, null);
-    var seq: u64 = 2;
-    while (m.writer.file_id == first.file_id) : (seq += 1) {
-        _ = try m.append(io, seq, 0, key, &value, null);
-    }
-    const length = blk: {
+    const cases = [_]struct { threshold: u64, extent: u64, page_size: usize }{
+        .{ .threshold = min_file_size, .extent = 1046304, .page_size = 65536 },
+        .{ .threshold = 16 << 20, .extent = 16774080, .page_size = 65536 },
+        .{ .threshold = 64 << 20, .extent = 67108776, .page_size = 8192 },
+    };
+    for (cases) |case| {
+        var tmp = std.testing.tmpDir(.{});
+        defer tmp.cleanup();
+        var m = try Manager.open(a, tmp.dir, io, 1, case.threshold);
+        defer m.close(io);
+        m.cache_budget = cache_budget;
+        const first = try m.append(io, 1, 0, key, &value, null);
+        var seq: u64 = 2;
+        while (m.writer.file_id == first.file_id) : (seq += 1) {
+            _ = try m.append(io, seq, 0, key, &value, null);
+        }
         const holder = try m.acquireReader(first.file_id);
         defer holder.release();
-        const length = try holder.data.file.length(io.backend);
-        try std.testing.expect(length < min_file_size);
-        try std.testing.expectEqual(@as(usize, 65536), holder.data.checked_page_bytes);
-        break :blk length;
-    };
-    m.evictReader(first.file_id);
-    m.cache_budget = @intCast(length);
-    const small = try m.acquireReader(first.file_id);
-    defer small.release();
-    try std.testing.expectEqual(@as(usize, 8192), small.data.checked_page_bytes);
+        const extent = try holder.data.file.length(io.backend);
+        try std.testing.expectEqual(case.extent, extent);
+        try std.testing.expect(extent < case.threshold);
+        try std.testing.expectEqual(@as(?usize, cache_budget), m.cache_budget);
+        try std.testing.expectEqual(case.page_size, holder.data.checked_page_bytes);
+        try std.testing.expectEqual(extent & ~@as(u64, case.page_size - 1), holder.data.read_ahead_extent);
+        var cache = @import("../cache/block_cache.zig").BlockCache.init(a, io, cache_budget);
+        defer cache.deinit();
+        var cursor: Manager.ScanReadContext = .{ .manager = &m };
+        defer cursor.deinit();
+        var out: [4096]u8 = undefined;
+        try std.testing.expectEqualStrings(&value, try cursor.readValueTo(
+            first.file_id,
+            first.offset,
+            key,
+            value.len,
+            .{ .buffer = &out },
+            &cache,
+            8192,
+        ));
+        try std.testing.expectEqual(case.page_size, cursor.page_cursor.page_size);
+    }
 }
 
 test "manager scan cursor: file switches and closing preserve one page and release before retirement" {
