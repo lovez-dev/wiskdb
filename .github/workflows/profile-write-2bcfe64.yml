@@ -1,7 +1,15 @@
-name: Write-stage diagnostics (manual only)
+name: Write-stage diagnostics
 
 on:
   workflow_dispatch:
+  push:
+    branches: [perf/profile-write-2bcfe64]
+    paths:
+      - .github/workflows/profile-write-2bcfe64.yml
+      - scripts/profile_write_2bcfe64.py
+      - scripts/README-profile-write.md
+      - benchmarks/profile_write_2bcfe64.zig
+      - profile.build.zig
 
 permissions:
   contents: read
@@ -64,8 +72,16 @@ jobs:
             done
           fi
           python3 scripts/profile_write_2bcfe64.py finish
-      - name: Retain raw diagnostic inputs, profiles and identity
+      - name: Confirm raw files are closed before artifact upload
+        id: artifact-state
         if: always()
+        shell: bash
+        run: |
+          if [ -f tmp/profile-write-2bcfe64-evidence/artifacts-ready ]; then
+            echo 'ready=true' >> "$GITHUB_OUTPUT"
+          fi
+      - name: Retain raw diagnostic inputs, profiles and identity
+        if: always() && steps.artifact-state.outputs.ready == 'true'
         uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
         with:
           name: profile-write-2bcfe64-${{ github.run_id }}

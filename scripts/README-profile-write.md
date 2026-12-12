@@ -1,8 +1,19 @@
 # Write-stage diagnostic profiles
 
-This manual-only workflow profiles the production source at
+Required report failures, malformed output, lost events and zero-sample stages mark
+collection incomplete. Per-stage counts retain a conservative whole-pass lost count;
+lost events are not silently assigned to a successful stage. Raw perf data and stacks
+remain authoritative. Every owned process group is terminated, given a grace period,
+killed if necessary and reaped before finalization. Cancellation retains partial raw
+files and an incomplete result; upload starts only after evidence writers have exited.
+Telemetry startup, worker failures and gaps in full-pass coverage are explicit failures.
+WAL/VLog directories are classified separately from files, including directory fsync.
+
+This branch-scoped workflow profiles the production source at
 `2bcfe64db67582583b132ec81d1b8078533e5f46`. It does not provide performance acceptance
-or change the Rust comparison protocol. No diagnostic task starts on branch push.
+or change the Rust comparison protocol. Pushes affecting the five diagnostic inputs
+start it only on `perf/profile-write-2bcfe64`. Keep prepared commits local until all
+other workflows finish; the authorized push is the initial execution entry point.
 
 Before dispatch, wait until every other workflow in this repository has finished.
 A runtime guard rejects other active or queued runs, retains complete paginated API
@@ -11,11 +22,11 @@ query also rejects short foreign runs missed between snapshots. Any overlap or A
 failure writes `invalid.jsonl`; retain the artifact and arrange a separate run rather
 than selecting individual samples. Avoid dispatching unrelated work until upload ends.
 
-After scheduling approval, dispatch the prepared ref explicitly:
-
-```sh
-gh workflow run profile-write-2bcfe64.yml --ref perf/profile-write-2bcfe64 --repo lovez-dev/wiskdb
-```
+Initial scheduling uses a push of the prepared local diagnostic commit, after the
+measurement owner confirms there is no other active run. `workflow_dispatch` remains
+available once GitHub knows this workflow on the default branch; it cannot bootstrap
+a workflow that exists only on this non-default branch. Do not rely on manual dispatch
+for the initial execution.
 
 The workflow first checks formatting, runs the original two Safe benchmark validation
 tests, and builds Fast. The diagnostic benchmark adds fourteen start/end markers and

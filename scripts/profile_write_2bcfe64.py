@@ -26,11 +26,116 @@ SYSCALLS = (
     "open", "openat", "openat2", "close", "dup", "dup2", "dup3", "fcntl",
 )
 COMMANDS = []
+OWNED = {}
+CANCELLED = False
+STARTING = False
+PROCESS_RECORD = f"owned-processes-{os.getpid()}.json"
+PROCESSES = {}
+FAILURES = []
+
+
+class DiagnosticCancelled(BaseException):
+    pass
+
+
+def process_start(pid):
+    try:
+        return Path(f"/proc/{pid}/stat").read_text().rsplit(")", 1)[1].split()[19]
+    except FileNotFoundError:
+        return None
+
+
+def signal_group(pid, signum):
+    try:
+        os.killpg(pid, signum)
+    except ProcessLookupError:
+        pass
+    except PermissionError:
+        subprocess.run(["sudo", "-n", "kill", "-s", signal.Signals(signum).name,
+                        "--", f"-{pid}"], check=True, timeout=10)
+
+
+def group_alive(pid):
+    for entry in Path("/proc").iterdir():
+        if not entry.name.isdigit():
+            continue
+        try:
+            fields = (entry / "stat").read_text().rsplit(")", 1)[1].split()
+            if int(fields[2]) == pid and fields[0] != "Z":
+                return True
+        except (FileNotFoundError, ProcessLookupError):
+            continue
+    return False
+
+
+def stop_owned(process):
+    # The group may outlive its leader; give every descendant time to close raw files.
+    signal_group(process.pid, signal.SIGTERM)
+    deadline = time.monotonic() + 5
+    while group_alive(process.pid) and time.monotonic() < deadline:
+        process.poll()
+        time.sleep(0.05)
+    signal_group(process.pid, signal.SIGKILL)
+    process.wait(timeout=10)
+    deadline = time.monotonic() + 10
+    while group_alive(process.pid) and time.monotonic() < deadline:
+        time.sleep(0.05)
+    if group_alive(process.pid):
+        raise RuntimeError("Owned process group did not exit; raw files remain incomplete")
+    PROCESSES.pop(process.pid, None)
+    OWNED.pop(process.pid, None)
+    save(PROCESS_RECORD, list(OWNED.values()))
+
+
+def start_owned(command, **kwargs):
+    global STARTING
+    # Signal handlers defer raising until the child has a cleanup owner.
+    STARTING = True
+    try:
+        process = subprocess.Popen(command, start_new_session=True, **kwargs)
+        PROCESSES[process.pid] = process
+        OWNED[process.pid] = {"pid": process.pid, "start": process_start(process.pid),
+                              "command": command}
+        save(PROCESS_RECORD, list(OWNED.values()))
+    finally:
+        STARTING = False
+    if CANCELLED:
+        raise DiagnosticCancelled("Interrupted while registering a child")
+    return process
+
+
+def capture(command, timeout=30, capture_output=True, text=True):
+    process = start_owned(command, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
+    try:
+        stdout, stderr = process.communicate(timeout=timeout)
+        return subprocess.CompletedProcess(command, process.returncode, stdout, stderr)
+    finally:
+        stop_owned(process)
+
+
+def capture_output(command, text=False):
+    result = capture(command)
+    result.check_returncode()
+    return result.stdout if text else result.stdout.encode()
+
+
+def cancel(signum, _frame):
+    global CANCELLED
+    CANCELLED = True
+    # Ignore subsequent signals while finally blocks stop and reap owned processes.
+    signal.signal(signal.SIGINT, signal.SIG_IGN)
+    signal.signal(signal.SIGTERM, signal.SIG_IGN)
+    if STARTING:
+        return
+    raise DiagnosticCancelled(f"Interrupted by {signal.Signals(signum).name}")
 
 
 def save(name, value):
     OUT.mkdir(parents=True, exist_ok=True)
-    (OUT / name).write_text(json.dumps(value, indent=2) + "\n")
+    target = OUT / name
+    temporary = OUT / (name + f".{os.getpid()}.pending")
+    temporary.write_text(json.dumps(value, indent=2) + "\n")
+    temporary.replace(target)
 
 
 def digest(path):
@@ -59,7 +164,7 @@ def guard_once():
             while True:
                 endpoint = (f"repos/{repository}/actions/runs?status={status}"
                             f"&per_page=100&page={page}")
-                result = subprocess.run(
+                result = capture(
                     ["gh", "api", endpoint], capture_output=True, text=True, timeout=30,
                 )
                 record = {"endpoint": endpoint, "returncode": result.returncode,
@@ -89,7 +194,7 @@ def audit_run_history():
     """Catch short workflows that started and ended between live API snapshots."""
     repository = os.environ["GITHUB_REPOSITORY"]
     own_run = int(os.environ["GITHUB_RUN_ID"])
-    own = subprocess.run(
+    own = capture(
         ["gh", "api", f"repos/{repository}/actions/runs/{own_run}"],
         capture_output=True, text=True, timeout=30,
     )
@@ -105,7 +210,7 @@ def audit_run_history():
     while True:
         endpoint = (f"repos/{repository}/actions/runs?per_page=100&page={page}"
                     f"&created=%3E%3D{created}")
-        result = subprocess.run(["gh", "api", endpoint], capture_output=True,
+        result = capture(["gh", "api", endpoint], capture_output=True,
                                 text=True, timeout=30)
         pages.append({"endpoint": endpoint, "stdout": result.stdout,
                       "stderr": result.stderr, "returncode": result.returncode})
@@ -137,6 +242,8 @@ def monitor_actions():
                     return
                 time.sleep(1)
     finally:
+        for process in list(PROCESSES.values()):
+            stop_owned(process)
         (OUT / "monitor-stopped").touch()
 
 
@@ -147,21 +254,13 @@ def run(label, command, timeout=1800, required=True):
     try:
         with (OUT / (label + ".stdout")).open("w") as stdout:
             with (OUT / (label + ".stderr")).open("w") as stderr:
-                process = subprocess.Popen(command, stdout=stdout, stderr=stderr,
-                                           start_new_session=True)
+                process = start_owned(command, stdout=stdout, stderr=stderr)
                 try:
                     code = process.wait(timeout=timeout)
-                except subprocess.TimeoutExpired:
-                    # Kill the owned timeout wrapper; it signals its profiler and benchmark group.
-                    os.killpg(process.pid, signal.SIGTERM)
-                    try:
-                        process.wait(timeout=15)
-                    except subprocess.TimeoutExpired:
-                        os.killpg(process.pid, signal.SIGKILL)
-                        process.wait()
-                    raise
+                finally:
+                    stop_owned(process)
         record["returncode"] = code
-    except Exception as error:
+    except BaseException as error:
         record["error"] = repr(error)
         raise
     finally:
@@ -199,7 +298,7 @@ def verify_source(label):
     )
     if build != Path("build.zig").read_bytes():
         raise RuntimeError("Diagnostic build must differ only by benchmark path")
-    tracked = subprocess.check_output(["git", "ls-files", "-z"]).split(b"\0")
+    tracked = capture_output(["git", "ls-files", "-z"]).split(b"\0")
     hashes = {os.fsdecode(path): digest(os.fsdecode(path)) for path in tracked if path}
     if BINARY.exists():
         hashes[str(BINARY)] = digest(BINARY)
@@ -217,10 +316,11 @@ def verify_source(label):
         raise RuntimeError("Only the five new diagnostic inputs may differ from baseline")
 
 
-def resources(label, stop):
+def resources(label, stop, ready):
     """Capture raw 100ms host/child I/O and process identity for independent attribution."""
     with (OUT / (label + "-resources.jsonl")).open("w") as output:
-        while not stop.is_set():
+        while True:
+            final_sample = stop.is_set()
             row = {"monotonic_ns": time.monotonic_ns(), "unix_ns": time.time_ns()}
             for name in ("stat", "loadavg", "meminfo", "diskstats"):
                 row[name] = Path("/proc", name).read_text()
@@ -249,6 +349,9 @@ def resources(label, stop):
                     continue
             output.write(json.dumps(row) + "\n")
             output.flush()
+            ready.set()
+            if final_sample:
+                return
             stop.wait(0.1)
 
 
@@ -342,8 +445,7 @@ def trace_summary(label, trace, windows):
                 records += 1
                 phase = phase_at(record["unix_ns"], windows)
                 arguments = record["arguments"]
-                file_class = ("WAL" if "/WAL/" in arguments else
-                              "VLog" if "/VLOG/" in arguments else "other-or-unresolved")
+                file_class = trace_file_class(arguments)
                 record["phase"] = phase
                 record["file_class"] = file_class
                 end_phase = phase_at(record["unix_ns"] + record["elapsed_ns"], windows)
@@ -376,28 +478,108 @@ def trace_summary(label, trace, windows):
     trace.unlink()
 
 
-def perf_reports(label, data, windows, perf):
+def perf_reports(label, data, windows, perf, failures):
+    def analyze(suffix, args):
+        code = run(label + "-" + suffix, ["sudo", "-n", perf, *args], required=False)
+        if code:
+            failures.append(f"{label}-{suffix}: analysis exit {code}")
+        return code
+
+    # Count raw samples independently from human-readable percentages and retain lost records.
+    script_name = label + "-all-stacks"
+    code = analyze("all-stacks", ["script", "-f", "--ns", "--show-lost-events",
+                                 "-F", "comm,pid,tid,cpu,time,event,ip,sym,dso",
+                                 "-i", str(data)])
+    samples = []
+    lost = 0
+    parse_errors = []
+    if not code:
+        for line in (OUT / (script_name + ".stdout")).read_text().splitlines():
+            if "PERF_RECORD_LOST" in line:
+                match = re.search(r"lost\s+(\d+)|(\d+)\s+lost", line, re.I)
+                if not match:
+                    parse_errors.append("Unrecognized lost-event record: " + line)
+                else:
+                    lost += int(match[1] or match[2])
+            elif "cpu-clock" in line:
+                match = re.search(r"\s(\d+\.\d+):\s+(?:\d+\s+)?cpu-clock:", line)
+                if not match:
+                    parse_errors.append("Unrecognized sample header: " + line)
+                else:
+                    samples.append(int(Decimal(match[1]) * 10**9))
+    script_errors = (OUT / (script_name + ".stderr")).read_text()
+    if re.search(r"\blost\b", script_errors, re.I):
+        parse_errors.append("perf script reported sample loss on stderr; inspect raw evidence")
+    failures.extend(f"{label}: {error}" for error in parse_errors)
+    counts = {}
     for stage, window in windows.items():
-        start = Decimal(window["start"]["monotonic_ns"]) / 10**9
-        end = Decimal(window["end"]["monotonic_ns"]) / 10**9
-        interval = f"{start:.9f},{end:.9f}"
-        common = ["sudo", "-n", perf, "report", "-f", "--stdio", "--inline",
-                  "--time", interval, "-i", str(data)]
+        start_ns = window["start"]["monotonic_ns"]
+        end_ns = window["end"]["monotonic_ns"]
+        count = sum(start_ns <= stamp <= end_ns for stamp in samples)
+        counts[stage] = {"samples": count, "lost_samples_whole_pass": lost,
+                         "complete": not code and not parse_errors and count > 0 and lost == 0}
+        if not counts[stage]["complete"]:
+            failures.append(f"{label}-{stage}: missing, lost or unparseable CPU samples")
+        interval = f"{Decimal(start_ns) / 10**9:.9f},{Decimal(end_ns) / 10**9:.9f}"
+        common = ["report", "-f", "--stdio", "--inline", "--time", interval,
+                  "-i", str(data)]
         for suffix, extra in (
             ("self", ["--show-nr-samples", "--no-children", "--call-graph", "none"]),
             ("lines", ["--show-nr-samples", "--no-children", "--call-graph", "none",
                        "--sort", "symbol,srcline"]),
             ("callgraph", ["--children", "--call-graph", "graph,1,caller"]),
         ):
-            run(label + "-" + stage + "-" + suffix,
-                common + extra + ["--percent-limit", "0.5"], required=False)
-        run(label + "-" + stage + "-stacks", [
-            "sudo", "-n", perf, "script", "-f", "--ns", "--time", interval,
-            "-i", str(data),
-        ], required=False)
+            name = stage + "-" + suffix
+            report_code = analyze(name, common + extra + ["--percent-limit", "0"])
+            if not report_code:
+                report = (OUT / (label + "-" + name + ".stdout")).read_text()
+                header_present = any(header in report for header in ("Overhead", "Children"))
+                if ("# Samples:" not in report or not header_present or
+                        not re.search(r"\d+\.\d+%", report)):
+                    failures.append(f"{label}-{name}: malformed or empty perf report")
+        stack_code = analyze(stage + "-stacks", ["script", "-f", "--ns", "--time", interval,
+                                                "-i", str(data)])
+        if (not stack_code and not
+                (OUT / (label + "-" + stage + "-stacks.stdout")).read_text().strip()):
+            failures.append(f"{label}-{stage}: empty phase stack report")
+        counts[stage]["complete"] = counts[stage]["complete"] and not any(
+            failure.startswith(f"{label}-{stage}") for failure in failures)
+    save(label + "-sample-counts.json", {"stages": counts, "total_samples": len(samples),
+                                         "lost_samples": lost, "parse_errors": parse_errors})
 
 
-def profile():
+def trace_file_class(arguments):
+    # A directory fsync names /WAL itself, while file I/O names /WAL/<number>.
+    for name, domain in (("WAL", "WAL"), ("VLOG", "VLog")):
+        if f"/{name}/" in arguments:
+            return domain + "-file"
+        if re.search(r"/" + name + r'(?:>|["\s,)]|$)', arguments):
+            return domain + "-directory"
+    return "other-or-unresolved"
+
+
+def resource_worker(label, stop, ready, errors):
+    try:
+        resources(label, stop, ready)
+    except BaseException as error:
+        errors.append(repr(error))
+        ready.set()
+
+
+def verify_resources(label, errors):
+    if errors:
+        raise RuntimeError("Resource telemetry failed: " + "; ".join(errors))
+    rows = [json.loads(line) for line in
+            (OUT / (label + "-resources.jsonl")).read_text().splitlines()]
+    command = next(record for record in COMMANDS if record["label"] == label)
+    stamps = [row["monotonic_ns"] for row in rows]
+    if (len(stamps) < 2 or stamps[0] > command["start_monotonic_ns"] or
+            stamps[-1] < command["end_monotonic_ns"] or
+            any(b <= a or b - a > 2_000_000_000 for a, b in zip(stamps, stamps[1:]))):
+        raise RuntimeError("Resource telemetry does not continuously cover the full pass")
+
+
+def collect_profiles():
     guard_once()
     verify_source("before")
     for label, command in (("cpu", ["lscpu"]), ("uname", ["uname", "-a"]),
@@ -410,7 +592,7 @@ def profile():
     perf_candidates = sorted(Path("/usr/lib/linux-tools").glob("*/perf"))
     perf = str(perf_candidates[-1]) if perf_candidates else shutil.which("perf")
     if not perf:
-        save("perf-unavailable.json", {"error": "perf not installed"})
+        raise RuntimeError("perf not installed; raw evidence retained")
     events = ["task-clock", "context-switches", "cpu-migrations", "page-faults"]
     if perf:
         run("perf-version", [perf, "version"], required=False)
@@ -421,7 +603,7 @@ def profile():
             if code == 0 and "<not" not in (OUT / (name + ".stderr")).read_text():
                 events.append(event)
     save("identity.json", {
-        "source_base": BASE, "head": subprocess.check_output(
+        "source_base": BASE, "head": capture_output(
             ["git", "rev-parse", "HEAD"], text=True).strip(),
         "binary_sha256": digest(BINARY), "cpu": 0, "allowed_affinity": allowed,
         "configs": CONFIGS, "events": events, "run_id": os.environ["GITHUB_RUN_ID"],
@@ -433,7 +615,7 @@ def profile():
     })
     run("binary-build-id", ["readelf", "-n", str(BINARY)], required=False)
     run("disassembly", ["objdump", "-d", "-l", "--demangle", str(BINARY)], required=False)
-    failures = []
+    failures = FAILURES
     for durability, count, size in CONFIGS:
         for kind in ("cpu", "syscalls"):
             guard_once()
@@ -461,27 +643,43 @@ def profile():
                     continue
                 command = ["strace", "-f", "-ttt", "-T", "-yy", "-s", "512",
                            "-e", "trace=" + ",".join(SYSCALLS), "-o", str(trace), *command]
-            command = ["timeout", "--signal=TERM", "--kill-after=10s", "1500s", *command]
+            command = ["timeout", "--foreground", "--signal=TERM", "--kill-after=10s",
+                       "1500s", *command]
             stop = threading.Event()
-            monitor = threading.Thread(target=resources, args=(label, stop))
+            ready = threading.Event()
+            telemetry_errors = []
+            monitor = threading.Thread(target=resource_worker, daemon=True,
+                                       args=(label, stop, ready, telemetry_errors))
             monitor.start()
             try:
+                if not ready.wait(timeout=10) or telemetry_errors:
+                    raise RuntimeError("Resource telemetry failed to start")
                 code = run(label, command, timeout=1530, required=False)
             finally:
                 stop.set()
-                monitor.join()
+                monitor.join(timeout=15)
+                if monitor.is_alive():
+                    raise RuntimeError("Resource telemetry failed to stop")
+            try:
+                verify_resources(label, telemetry_errors)
+            except Exception as error:
+                failures.append(f"{label}: {error}")
             if kind == "cpu" and data.exists():
-                run(label + "-readable", ["sudo", "-n", "chmod", "a+r", str(data)],
-                    required=False)
+                if run(label + "-readable", ["sudo", "-n", "chmod", "a+r", str(data)],
+                       required=False):
+                    failures.append(label + ": cannot make raw perf data readable")
             guard_once()
             if code:
                 failures.append(f"{label}: exit {code}")
                 continue
-            windows = verify_output(label, count, size)
-            if kind == "cpu":
-                perf_reports(label, data, windows, perf)
-            else:
-                trace_summary(label, trace, windows)
+            try:
+                windows = verify_output(label, count, size)
+                if kind == "cpu":
+                    perf_reports(label, data, windows, perf, failures)
+                else:
+                    trace_summary(label, trace, windows)
+            except Exception as error:
+                failures.append(f"{label}: analysis failed: {error!r}")
     verify_source("after")
     if (OUT / "before-hashes.json").read_bytes() != (OUT / "after-hashes.json").read_bytes():
         raise RuntimeError("Source/binary hashes changed during profiling")
@@ -489,6 +687,34 @@ def profile():
                                   "acceptance": False})
     if failures:
         raise RuntimeError("Some diagnostic passes unavailable or failed; raw evidence retained")
+
+
+def profile():
+    save("profile-active.json", {"pid": os.getpid(), "start": process_start(os.getpid()),
+                                 "active": True})
+    save("profile-result.json", {"complete": False, "failures": ["Collection in progress"],
+                                  "acceptance": False})
+    try:
+        collect_profiles()
+    except BaseException as error:
+        result = json.loads((OUT / "profile-result.json").read_text())
+        result["complete"] = False
+        result["failures"] = list(FAILURES) + [repr(error)]
+        result["cancelled"] = CANCELLED
+        save("profile-result.json", result)
+        raise
+    finally:
+        try:
+            for process in list(PROCESSES.values()):
+                stop_owned(process)
+        except BaseException as error:
+            result = json.loads((OUT / "profile-result.json").read_text())
+            result["complete"] = False
+            result["failures"].append("Cleanup failed: " + repr(error))
+            save("profile-result.json", result)
+            raise
+        save("profile-active.json", {"pid": os.getpid(), "start": process_start(os.getpid()),
+                                     "active": False})
 
 
 def finish():
@@ -500,6 +726,26 @@ def finish():
         invalidate("Retrospective history could not be audited: " + repr(error))
     if (OUT / "actions-monitor.pid").exists() and not (OUT / "monitor-stopped").exists():
         invalidate("Actions monitor did not stop cleanly before evidence finalization")
+    # A canceled profile must finish cleanup before any manifest hashes live raw files.
+    active_path = OUT / "profile-active.json"
+    if active_path.exists():
+        active = json.loads(active_path.read_text())
+        if active["active"] and process_start(active["pid"]) == active["start"]:
+            raise RuntimeError("Profiler still active; retain partial raw files without a manifest")
+    if (OUT / "actions-monitor.pid").exists() and not (OUT / "monitor-stopped").exists():
+        raise RuntimeError("Monitor still active; raw files are not ready to hash")
+    for record_path in OUT.glob("owned-processes-*.json"):
+        if json.loads(record_path.read_text()):
+            raise RuntimeError("Owned processes not reaped; retain partial raw files unhashed")
+    result_path = OUT / "profile-result.json"
+    if not result_path.exists():
+        save("profile-result.json", {"complete": False, "failures": ["Collection never started"],
+                                      "acceptance": False})
+    if (OUT / "invalid.jsonl").exists():
+        result = json.loads(result_path.read_text())
+        result["complete"] = False
+        result["failures"].append("Isolation or monitor audit failed")
+        save("profile-result.json", result)
     # Include all raw evidence and logs, but exclude the explicitly named database directories.
     files = {str(path.relative_to(OUT)): {"size": path.stat().st_size,
                                         "sha256": digest(path)}
@@ -507,6 +753,7 @@ def finish():
              not any(part.endswith("-database") for part in path.relative_to(OUT).parts) and
              path.name != "artifact-manifest.json"}
     save("artifact-manifest.json", {"head": os.environ.get("GITHUB_SHA"), "files": files})
+    (OUT / "artifacts-ready").touch()
     if (OUT / "invalid.jsonl").exists():
         raise RuntimeError("Isolation failed; all measurements are invalid")
 
@@ -529,4 +776,14 @@ def main():
 
 
 if __name__ == "__main__":
-    main()
+    signal.signal(signal.SIGINT, cancel)
+    signal.signal(signal.SIGTERM, cancel)
+    try:
+        main()
+    except (DiagnosticCancelled, KeyboardInterrupt) as error:
+        save("interrupted.json", {"complete": False, "error": repr(error),
+                                  "acceptance": False})
+        raise SystemExit(130)
+    finally:
+        for process in list(PROCESSES.values()):
+            stop_owned(process)
