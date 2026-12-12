@@ -1,66 +1,57 @@
-name: Performance
+name: Diagnose 16KiB VLog write regression
 
 on:
   push:
-    branches: [main]
-  pull_request:
+    branches: [perf/vlog16k-write-profile]
   workflow_dispatch:
 
 permissions:
   contents: read
 
-concurrency:
-  group: performance-${{ github.ref }}
-  cancel-in-progress: true
-
 jobs:
-  compare:
-    name: Matched Rust KV performance
+  profile:
     runs-on: ubuntu-24.04
-    timeout-minutes: 60
+    timeout-minutes: 30
     steps:
-      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
-      - uses: mlugg/setup-zig@d1434d08867e3ee9daa34448df10607b98908d29 # v2
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
+        with:
+          fetch-depth: 0
+      - uses: mlugg/setup-zig@d1434d08867e3ee9daa34448df10607b98908d29
         with:
           version: 0.17.1
-      - name: Select Rust toolchain
-        run: rustup default stable
-      - name: Record compilers
+      - name: Prepare exact sources and profilers
         run: |
-          zig version
-          rustc --version --verbose
-          cargo --version
-      - name: Build optimized Zig benchmark
-        run: zig build bench -Doptimize=fast
-      - name: Test Zig benchmark validation
-        run: zig build test-bench -Doptimize=safe
-      - name: Check Rust formatting
-        run: cargo fmt --manifest-path benchmarks/rust/Cargo.toml --check
-      - name: Build Rust comparators
-        run: cargo build --release --locked --manifest-path benchmarks/rust/Cargo.toml
-      - name: Test Rust benchmark validation
-        run: cargo test --release --locked --manifest-path benchmarks/rust/Cargo.toml
-      - name: Run benchmark harness tests
-        run: python3 -m unittest discover -s scripts -p 'test_benchmark.py'
-      - name: Compare every workload against the fastest measured Rust engine
-        run: python3 scripts/benchmark.py
-      - name: Publish comparison table
-        if: always()
+          mkdir -p out/vlog16k-write-profile
+          sudo apt-get update > out/vlog16k-write-profile/apt-update.log 2>&1
+          sudo apt-get install -y linux-tools-generic strace > out/vlog16k-write-profile/apt-install.log 2>&1
+          git worktree add --detach ../vlog16k-write-baseline 87b582eab7e84a96528a3ce7d979c6f7700fc01f
+          git worktree add --detach ../vlog16k-write-candidate 76fe8e8fbe359102a7addbd846462d28548ad6e2
+          cp benchmarks/wiskdb.zig ../vlog16k-write-baseline/benchmarks/wiskdb.zig
+          cp benchmarks/wiskdb.zig ../vlog16k-write-candidate/benchmarks/wiskdb.zig
+      - name: Finish both optimized builds before sampling
         run: |
-          if [ -f out/benchmarks/summary.md ]; then
-            cat out/benchmarks/summary.md >> "$GITHUB_STEP_SUMMARY"
-          fi
-      - name: Retain raw benchmark evidence
+          zig fmt --check benchmarks/wiskdb.zig
+          python3 -m py_compile scripts/vlog16k_write_profile.py
+          (cd ../vlog16k-write-baseline && zig build bench -Doptimize=fast -j2) > out/vlog16k-write-profile/build-baseline.log 2>&1
+          (cd ../vlog16k-write-candidate && zig build bench -Doptimize=fast -j2) > out/vlog16k-write-profile/build-candidate.log 2>&1
+          cp ../vlog16k-write-baseline/zig-out/bin/wiskdb-bench out/vlog16k-write-profile/baseline-wiskdb-bench
+          cp ../vlog16k-write-candidate/zig-out/bin/wiskdb-bench out/vlog16k-write-profile/candidate-wiskdb-bench
+      - name: Profile full unchanged workload sequentially
+        run: python3 scripts/vlog16k_write_profile.py
+      - name: Retain raw evidence and exact binaries
         if: always()
-        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
         with:
-          name: kv-performance-${{ github.sha }}
+          name: vlog16k-write-profile-${{ github.run_id }}
           path: |
-            out/benchmarks/environment.json
-            out/benchmarks/processes.jsonl
-            out/benchmarks/measurements.jsonl
-            out/benchmarks/summary.json
-            out/benchmarks/summary.md
-            benchmarks/rust/Cargo.lock
+            out/vlog16k-write-profile/*.json
+            out/vlog16k-write-profile/*.jsonl
+            out/vlog16k-write-profile/*.stdout
+            out/vlog16k-write-profile/*.stderr
+            out/vlog16k-write-profile/*.csv
+            out/vlog16k-write-profile/*.txt
+            out/vlog16k-write-profile/*.data
+            out/vlog16k-write-profile/*.log
+            out/vlog16k-write-profile/*-wiskdb-bench
           retention-days: 14
           if-no-files-found: warn

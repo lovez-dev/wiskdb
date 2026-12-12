@@ -93,6 +93,19 @@ const Reporter = struct {
     }
 };
 
+// Diagnostic timestamps do not change workload ordering or population.
+noinline fn profileMarker(phase: []const u8, boundary: []const u8, db: *kv.Db) void {
+    var timestamp: std.os.linux.timespec = undefined;
+    _ = std.os.linux.clock_gettime(.MONOTONIC, &timestamp);
+    std.debug.print("PROFILE {s} {s} {d}.{d:0>9} PID {d}\n", .{
+        phase, boundary, timestamp.sec, timestamp.nsec, std.os.linux.getpid(),
+    });
+    const stats = db.tables.block_cache.stats();
+    std.debug.print("CACHE {s} {s} hits={d} misses={d} evictions={d} bytes={d}\n", .{
+        phase, boundary, stats.hits, stats.misses, stats.evictions, stats.bytes,
+    });
+}
+
 fn verify(
     db: *kv.Db,
     allocator: std.mem.Allocator,
@@ -230,12 +243,14 @@ pub fn main(init: std.process.Init) !void {
     try report.emit("scan100", start, 128, checksum);
     try verifyScans(&db, data);
 
+    profileMarker("update", "start", &db);
     start = report.now();
     for (0..count) |i| {
         const id = permute(i, count);
         try db.put(&data.keys[id], data.value(id, true));
     }
     try report.emit("update", start, count, 0);
+    profileMarker("update", "end", &db);
     try verify(&db, allocator, data, .updated);
 
     start = report.now();
@@ -248,12 +263,14 @@ pub fn main(init: std.process.Init) !void {
     for (ops, count..) |*op, id| {
         op.* = .{ .put = .{ .key = &data.keys[id], .value = data.value(id, false) } };
     }
+    profileMarker("writebatch", "start", &db);
     start = report.now();
     var batch_at: usize = 0;
     while (batch_at < count) : (batch_at += 256) {
         try db.writeBatch(ops[batch_at..][0..256]);
     }
     try report.emit("writebatch", start, count, 0);
+    profileMarker("writebatch", "end", &db);
 
     try verify(&db, allocator, data, .final);
     try db.sync();
