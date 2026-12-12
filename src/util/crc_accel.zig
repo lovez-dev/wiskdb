@@ -88,6 +88,8 @@ pub fn update(state: u32, bytes: []const u8) u32 {
         return result;
     }
 
+    if (bytes.len >= 256) return updateEight(state, bytes);
+
     const wide: Vector = .{ 0x0154442bd4, 0x01c6e41596 };
     const narrow: Vector = .{ 0x01751997d0, 0x00ccaa009e };
 
@@ -112,15 +114,85 @@ pub fn update(state: u32, bytes: []const u8) u32 {
         a = fold(a, load(bytes[offset..]), narrow);
     }
 
-    a = multiply(a, narrow, 0x10) ^ Vector{ a[1], 0 };
+    return reduce(a, false);
+}
+
+fn updateEight(state: u32, bytes: []const u8) u32 {
+    @setEvalBranchQuota(100000);
+    const wide: Vector = .{ 0x0154442bd4, 0x01c6e41596 };
+    // For stride S bits, the reflected fold constants are reverse32(x^(S+32)
+    // mod P) << 1 and reverse32(x^(S-32) mod P) << 1, with P = 0x104c11db7.
+    // S = 1024 gives x^1056 and x^992 for eight independent 128-bit lanes.
+    const eight: Vector = .{ 0x01e88ef372, 0x014a7fe880 };
+    const narrow: Vector = .{ 0x01751997d0, 0x00ccaa009e };
+
+    var a = load(bytes) ^ Vector{ state, 0 };
+    var b = load(bytes[16..]);
+    var c = load(bytes[32..]);
+    var d = load(bytes[48..]);
+    var e = load(bytes[64..]);
+    var f = load(bytes[80..]);
+    var g = load(bytes[96..]);
+    var h = load(bytes[112..]);
+    var offset: usize = 128;
+
+    while (bytes.len - offset >= 128) : (offset += 128) {
+        a = fold(a, load(bytes[offset..]), eight);
+        b = fold(b, load(bytes[offset + 16 ..]), eight);
+        c = fold(c, load(bytes[offset + 32 ..]), eight);
+        d = fold(d, load(bytes[offset + 48 ..]), eight);
+        e = fold(e, load(bytes[offset + 64 ..]), eight);
+        f = fold(f, load(bytes[offset + 80 ..]), eight);
+        g = fold(g, load(bytes[offset + 96 ..]), eight);
+        h = fold(h, load(bytes[offset + 112 ..]), eight);
+    }
+
+    // Pair the first and second groups 64 bytes apart, then collapse the
+    // remaining four adjacent lanes with the original 16-byte operator.
+    a = fold(a, e, wide);
+    b = fold(b, f, wide);
+    c = fold(c, g, wide);
+    d = fold(d, h, wide);
+
+    a = fold(a, b, narrow);
+    a = fold(a, c, narrow);
+    a = fold(a, d, narrow);
+
+    while (offset < bytes.len) : (offset += 16) {
+        a = fold(a, load(bytes[offset..]), narrow);
+    }
+
+    return reduce(a, true);
+}
+
+// Keep the short-input reduction unchanged; only the eight-lane path uses
+// explicit SIMD shifts to avoid scalar extraction and vector reconstruction.
+inline fn reduce(input: Vector, comptime vector_shift: bool) u32 {
+    const narrow: Vector = .{ 0x01751997d0, 0x00ccaa009e };
+    var a = multiply(input, narrow, 0x10) ^ Vector{ input[1], 0 };
     const mask: Vector = .{ 0xffffffff, 0xffffffff };
-    const shifted: Vector = @bitCast(@as(u128, @bitCast(a)) >> 32);
+    const shifted: Vector = if (vector_shift)
+        shiftRight4(a)
+    else
+        @bitCast(@as(u128, @bitCast(a)) >> 32);
     a = multiply(a & mask, .{ 0x0163cd6124, 0 }, 0x00) ^ shifted;
 
     const polynomial: Vector = .{ 0x01db710641, 0x01f7011641 };
     const reduced = multiply(multiply(a & mask, polynomial, 0x10) & mask, polynomial, 0x00) ^ a;
-
     return @truncate(reduced[0] >> 32);
+}
+
+inline fn shiftRight4(a: Vector) Vector {
+    if (comptime std.Target.x86.featureSetHas(builtin.cpu.features, .avx)) {
+        return asm ("vpsrldq $4, %[source], %[out]"
+            : [out] "=x" (-> Vector),
+            : [source] "x" (a),
+        );
+    }
+    return asm ("psrldq $4, %[out]"
+        : [out] "=x" (-> Vector),
+        : [source] "0" (a),
+    );
 }
 
 test "accelerated IEEE CRC: unaligned raw states agree with bitwise polynomial" {
@@ -149,5 +221,73 @@ test "accelerated IEEE CRC: unaligned raw states agree with bitwise polynomial" 
 
             try std.testing.expectEqual(reference, update(seed, bytes));
         }
+    }
+}
+
+test "accelerated IEEE CRC: eight-lane loop and remainder boundaries preserve raw states" {
+    if (comptime !available) return;
+    var prng = std.Random.DefaultPrng.init(0x98e16b37);
+    const random = prng.random();
+    var storage: [65536 + 31]u8 = undefined;
+    random.bytes(&storage);
+
+    for (0..32) |offset| {
+        for ([_]usize{
+            240,  256,  272,  368,  384,  496,   512,   528,
+            1008, 1024, 1040, 4096, 4112, 65520, 65536,
+        }) |len| {
+            const bytes = storage[offset..][0..len];
+            const seed = random.int(u32);
+            var expected = seed;
+            for (bytes) |byte| {
+                expected ^= byte;
+                for (0..8) |_| {
+                    expected = (expected >> 1) ^
+                        (if (expected & 1 != 0) @as(u32, 0xedb88320) else 0);
+                }
+            }
+            try std.testing.expectEqual(expected, update(seed, bytes));
+            const prefix = update(seed, bytes[0..128]);
+            try std.testing.expectEqual(expected, update(prefix, bytes[128..]));
+        }
+    }
+}
+
+test "accelerated IEEE CRC: 128-byte fold constants match polynomial zero advance" {
+    // Exhausting the 128 basis vectors proves this linear fold operator for
+    // every lane, independently of hardware instructions or initial CRC state.
+    const reference = struct {
+        fn raw(bytes: []const u8) u32 {
+            var state: u32 = 0;
+            for (bytes) |byte| {
+                state ^= byte;
+                for (0..8) |_| {
+                    state = (state >> 1) ^
+                        (if (state & 1 != 0) @as(u32, 0xedb88320) else 0);
+                }
+            }
+            return state;
+        }
+
+        fn multiply(a: u64, b: u64) u128 {
+            var product: u128 = 0;
+            for (0..64) |bit| {
+                if ((b >> @intCast(bit)) & 1 != 0) {
+                    product ^= @as(u128, a) << @intCast(bit);
+                }
+            }
+            return product;
+        }
+    };
+    const constants: Vector = .{ 0x01e88ef372, 0x014a7fe880 };
+    for (0..128) |bit| {
+        const lane = @as(u128, 1) << @intCast(bit);
+        const folded = reference.multiply(@truncate(lane), constants[0]) ^
+            reference.multiply(@truncate(lane >> 64), constants[1]);
+        var advanced: [144]u8 = @splat(0);
+        var folded_bytes: [16]u8 = undefined;
+        std.mem.writeInt(u128, advanced[0..16], lane, .little);
+        std.mem.writeInt(u128, &folded_bytes, folded, .little);
+        try std.testing.expectEqual(reference.raw(&advanced), reference.raw(&folded_bytes));
     }
 }
