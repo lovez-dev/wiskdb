@@ -64,11 +64,9 @@ pub const Reader = struct {
         });
     }
 
-    /// Read a value into owned or caller-provided storage after validating its
-    /// reference. Small records need one bounded read before result allocation.
-    /// A cached immutable record is authoritative until eviction: validate its
-    /// bytes without rereading the file, just like readAtCached. The caller must
-    /// pin the reader through this operation and enforce the retirement gate.
+    /// Read a value into owned or caller-provided storage after checking its
+    /// reference identity and validating stored bytes before result allocation.
+    /// Point reads retain the existing cache-admission policy.
     pub fn readValueTo(
         self: *Reader,
         offset: u64,
@@ -77,6 +75,33 @@ pub const Reader = struct {
         target: Target,
         cache: ?*BlockCache,
         max_record_bytes: usize,
+    ) ![]const u8 {
+        return self.readValueToInternal(offset, expected_key, value_len, target, cache, max_record_bytes, false);
+    }
+
+    /// Scans may retain validated large records for subsequent iterations.
+    pub fn readValueToForScan(
+        self: *Reader,
+        offset: u64,
+        expected_key: []const u8,
+        value_len: usize,
+        target: Target,
+        cache: ?*BlockCache,
+        max_record_bytes: usize,
+    ) ![]const u8 {
+        return self.readValueToInternal(offset, expected_key, value_len, target, cache, max_record_bytes, true);
+    }
+
+    /// Shared implementation; the caller pins the reader and enforces retirement.
+    fn readValueToInternal(
+        self: *Reader,
+        offset: u64,
+        expected_key: []const u8,
+        value_len: usize,
+        target: Target,
+        cache: ?*BlockCache,
+        max_record_bytes: usize,
+        promote_large_scan_values: bool,
     ) ![]const u8 {
         if (offset % entry.entry_align != 0 or offset > std.math.maxInt(u32) or
             expected_key.len > std.math.maxInt(u32) or value_len > std.math.maxInt(u32))
@@ -108,6 +133,7 @@ pub const Reader = struct {
                 value_len,
                 target,
                 cache.?,
+                promote_large_scan_values,
             )) {
                 .value => |value| return value,
                 .fallback => record_checked = true,
@@ -211,6 +237,7 @@ pub const Reader = struct {
         value_len: usize,
         target: Target,
         cache: *BlockCache,
+        promote_large_scan_values: bool,
     ) !PageResult {
         // Observe crossing records too: their exact-read fallback must not break
         // a real sequential run at a page boundary. Large records never get here.
@@ -252,7 +279,22 @@ pub const Reader = struct {
             var held = cached;
             defer held.release();
             switch (held) {
-                .raw, .verified => return .{
+                .raw => |record_handle| {
+                    const value = if (promote_large_scan_values)
+                        try self.copyScanRecordToTarget(
+                            cache,
+                            record_key,
+                            record_handle.bytes(),
+                            expected_key,
+                            value_len,
+                            target,
+                            true,
+                        )
+                    else
+                        try self.copyCachedValue(held, expected_key, value_len, target);
+                    return .{ .value = value };
+                },
+                .verified => return .{
                     .value = try self.copyCachedValue(held, expected_key, value_len, target),
                 },
                 .page => |page_handle| {
@@ -260,12 +302,16 @@ pub const Reader = struct {
                     _ = self.page_hits.fetchAdd(1, .monotonic);
                     const bytes = page_handle.bytes();
                     if (bytes.len < start + record_len) return .fallback;
-                    const value = try self.validatedValue(
+                    const value = try self.copyScanRecordToTarget(
+                        cache,
+                        record_key,
                         bytes[start..][0..record_len],
                         expected_key,
                         value_len,
+                        target,
+                        promote_large_scan_values,
                     );
-                    return .{ .value = try target.copy(value) };
+                    return .{ .value = value };
                 },
             }
         }
@@ -286,8 +332,15 @@ pub const Reader = struct {
         const got = self.file.readPositionalAll(self.io.backend, page, page_offset) catch
             return .fallback;
         if (got != page.len) return .fallback;
-        const value = try self.validatedValue(page[start..][0..record_len], expected_key, value_len);
-        const result = try target.copy(value);
+        const result = try self.copyScanRecordToTarget(
+            cache,
+            record_key,
+            page[start..][0..record_len],
+            expected_key,
+            value_len,
+            target,
+            promote_large_scan_values,
+        );
         transferred = true; // insertOwned consumes page on errors and duplicate races.
         var held = cache.insertOwned(key, .{
             .data = page,
@@ -296,6 +349,36 @@ pub const Reader = struct {
         }) catch return .{ .value = result };
         held.release();
         return .{ .value = result };
+    }
+
+    fn copyScanRecordToTarget(
+        self: *Reader,
+        cache: *BlockCache,
+        record_key: @import("../cache/block_cache.zig").Key,
+        record: []const u8,
+        expected_key: []const u8,
+        value_len: usize,
+        target: Target,
+        promote_large_scan_values: bool,
+    ) ![]const u8 {
+        if (promote_large_scan_values and value_len >= 4096 and cache.canStore(record_key, record.len)) {
+            self.noteValidation();
+            const verified = cache.insertVerifiedVlogCopyExpected(
+                record_key,
+                record,
+                expected_key,
+                value_len,
+            ) catch |err| switch (err) {
+                error.OutOfMemory => null,
+                else => return err,
+            };
+            if (verified) |held| {
+                var pinned = held;
+                defer pinned.release();
+                return target.copy(pinned.value());
+            }
+        }
+        return target.copy(try self.validatedValue(record, expected_key, value_len));
     }
 
     fn copyCachedValue(
@@ -748,6 +831,363 @@ test "reader verified cache: trusted hits skip CRC but raw records and pages rev
         8192,
     ));
     try std.testing.expect(!failing.has_induced_failure);
+}
+
+test "reader scan cache: promote validated page records for repeated scans" {
+    const a = std.testing.allocator;
+    const io = Io{ .backend = std.testing.io };
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var w = try @import("writer.zig").Writer.create(tmp.dir, io, 99, 1 << 20);
+    defer w.close(io);
+
+    const payload: [4096]u8 = @splat(0x5a);
+    var pointers: [32]@import("writer.zig").Pointer = undefined;
+    for (&pointers, 0..) |*pointer, i| {
+        pointer.* = try w.append(io, i + 1, 0, "key", &payload, null);
+    }
+    const holder = try Reader.open(a, tmp.dir, io, 99);
+    defer holder.release();
+    var cache = BlockCache.init(a, io, 4 << 20);
+    defer cache.deinit();
+    var output: [payload.len]u8 = undefined;
+
+    var checks = holder.data.validation_checks.load(.monotonic);
+    try std.testing.expectEqualSlices(u8, &payload, try holder.data.readValueToForScan(
+        pointers[0].offset,
+        "key",
+        payload.len,
+        .{ .buffer = &output },
+        &cache,
+        8192,
+    ));
+    try std.testing.expectEqual(checks + 1, holder.data.validation_checks.load(.monotonic));
+    // A page miss admits both the raw page and the fully validated requested record.
+    try std.testing.expectEqual(@as(usize, 1), holder.data.page_lookups.load(.monotonic));
+    checks = holder.data.validation_checks.load(.monotonic);
+    _ = try holder.data.readValueToForScan(
+        pointers[0].offset,
+        "key",
+        payload.len,
+        .{ .buffer = &output },
+        &cache,
+        8192,
+    );
+    try std.testing.expectEqual(checks, holder.data.validation_checks.load(.monotonic));
+
+    // A resident raw page promotes its requested record, never its neighbors.
+    cache.invalidateFile(99);
+    var page: [Reader.page_bytes]u8 = undefined;
+    try disk.preadAll(w.file, io, &page, 0);
+    var cached_page = try cache.insertCopy(.{
+        .file_id = 99,
+        .offset = Reader.page_namespace,
+    }, &page);
+    cached_page.release();
+    checks = holder.data.validation_checks.load(.monotonic);
+    _ = try holder.data.readValueToForScan(
+        pointers[1].offset,
+        "key",
+        payload.len,
+        .{ .buffer = &output },
+        &cache,
+        8192,
+    );
+    try std.testing.expectEqual(checks + 1, holder.data.validation_checks.load(.monotonic));
+    try std.testing.expectEqual(@as(usize, 1), holder.data.page_hits.load(.monotonic));
+    checks = holder.data.validation_checks.load(.monotonic);
+    _ = try holder.data.readValueToForScan(
+        pointers[1].offset,
+        "key",
+        payload.len,
+        .{ .buffer = &output },
+        &cache,
+        8192,
+    );
+    try std.testing.expectEqual(checks, holder.data.validation_checks.load(.monotonic));
+    try std.testing.expectError(error.VLogCorrupted, holder.data.readValueToForScan(
+        pointers[1].offset,
+        "bad",
+        payload.len,
+        .{ .buffer = &output },
+        &cache,
+        8192,
+    ));
+    try std.testing.expectEqual(checks, holder.data.validation_checks.load(.monotonic));
+
+    // Cache-admission OOM falls back to full validation without losing the value.
+    var failing_cache_allocator = std.testing.FailingAllocator.init(a, .{ .fail_index = 0 });
+    var failing_cache = BlockCache.init(failing_cache_allocator.allocator(), io, 4 << 20);
+    defer failing_cache.deinit();
+    checks = holder.data.validation_checks.load(.monotonic);
+    try std.testing.expectEqualSlices(u8, &payload, try holder.data.readValueToForScan(
+        pointers[2].offset,
+        "key",
+        payload.len,
+        .{ .buffer = &output },
+        &failing_cache,
+        8192,
+    ));
+    try std.testing.expect(failing_cache_allocator.has_induced_failure);
+    try std.testing.expectEqual(checks + 2, holder.data.validation_checks.load(.monotonic));
+}
+
+test "reader scan cache: raw promotion survives pinned eviction and invalidation" {
+    const a = std.testing.allocator;
+    const io = Io{ .backend = std.testing.io };
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var w = try @import("writer.zig").Writer.create(tmp.dir, io, 110, 1 << 20);
+    defer w.close(io);
+    const payload: [4096]u8 = @splat(0x6b);
+    for (0..32) |i| {
+        _ = try w.append(io, i + 1, 0, "key", &payload, null);
+    }
+    const holder = try Reader.open(a, tmp.dir, io, 110);
+    defer holder.release();
+    const record_len = entry.header_len + 3 + payload.len + entry.crc_len;
+    var record: [record_len]u8 = undefined;
+    try disk.preadAll(w.file, io, &record, 0);
+    var cache = BlockCache.init(a, io, Reader.page_bytes);
+    defer cache.deinit();
+    const key = @import("../cache/block_cache.zig").Key{ .file_id = 110, .offset = 0 };
+    var output: [payload.len]u8 = undefined;
+
+    {
+        var raw = try cache.insertCopy(key, &record);
+        defer raw.release();
+        const checks = holder.data.validation_checks.load(.monotonic);
+        try std.testing.expectEqualSlices(u8, &payload, try holder.data.readValueToForScan(
+            0,
+            "key",
+            payload.len,
+            .{ .buffer = &output },
+            &cache,
+            8192,
+        ));
+        try std.testing.expectEqual(checks + 1, holder.data.validation_checks.load(.monotonic));
+        var promoted = cache.acquireVlog(key, null).?;
+        defer promoted.release();
+        try std.testing.expect(promoted == .verified);
+
+        // Both source and promoted records stay pinned while unrelated entries churn.
+        for (0..32) |i| {
+            var pressure = try cache.insertCopy(.{
+                .file_id = 111,
+                .offset = i * payload.len,
+            }, &payload);
+            pressure.release();
+        }
+        try std.testing.expect(cache.stats().evictions > 0);
+        cache.invalidateFile(110);
+        try std.testing.expectEqualSlices(u8, &record, raw.bytes());
+        try std.testing.expectEqualSlices(u8, &payload, promoted.verified.value());
+        try std.testing.expectEqualSlices(u8, &payload, try holder.data.readValueToForScan(
+            0,
+            "key",
+            payload.len,
+            .{ .buffer = &output },
+            &cache,
+            8192,
+        ));
+        try std.testing.expectEqual(checks + 1, holder.data.validation_checks.load(.monotonic));
+    }
+    cache.invalidateFile(110);
+    cache.invalidateFile(111);
+    try std.testing.expectEqual(@as(usize, 0), cache.stats().bytes);
+}
+
+test "reader scan cache: corrupt raw records and pages reject before result allocation" {
+    const a = std.testing.allocator;
+    const io = Io{ .backend = std.testing.io };
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var w = try @import("writer.zig").Writer.create(tmp.dir, io, 112, 1 << 20);
+    defer w.close(io);
+    const payload: [4096]u8 = @splat(0x39);
+    for (0..32) |i| {
+        _ = try w.append(io, i + 1, 0, "key", &payload, null);
+    }
+    const holder = try Reader.open(a, tmp.dir, io, 112);
+    defer holder.release();
+    var original: [Reader.page_bytes]u8 = undefined;
+    try disk.preadAll(w.file, io, &original, 0);
+    const record_len = entry.header_len + 3 + payload.len + entry.crc_len;
+    const Damage = enum { header_crc, lengths, payload_crc };
+
+    for ([_]bool{ false, true }) |page_source| {
+        for (std.enums.values(Damage)) |damage| {
+            var cache = BlockCache.init(a, io, 2 * Reader.page_bytes);
+            defer cache.deinit();
+            var damaged = original;
+            switch (damage) {
+                .header_crc => damaged[32] ^= 1,
+                .lengths => entry.encodeHeader(damaged[0..entry.header_len], 1, 0, 4, 4095),
+                .payload_crc => damaged[entry.header_len + 3] ^= 1,
+            }
+            var raw = try cache.insertCopy(.{
+                .file_id = 112,
+                .offset = if (page_source) Reader.page_namespace else 0,
+            }, damaged[0..if (page_source) Reader.page_bytes else record_len]);
+            raw.release();
+            var failing = std.testing.FailingAllocator.init(a, .{ .fail_index = 0 });
+            try std.testing.expectError(error.VLogCorrupted, holder.data.readValueToForScan(
+                0,
+                "key",
+                payload.len,
+                .{ .allocator = failing.allocator() },
+                &cache,
+                8192,
+            ));
+            try std.testing.expect(!failing.has_induced_failure);
+            cache.invalidateFile(112);
+            try std.testing.expectEqual(@as(usize, 0), cache.stats().bytes);
+        }
+    }
+}
+
+test "reader scan cache: failed output releases promoted record and source pins" {
+    const a = std.testing.allocator;
+    const io = Io{ .backend = std.testing.io };
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var w = try @import("writer.zig").Writer.create(tmp.dir, io, 113, 1 << 20);
+    defer w.close(io);
+    const payload: [4096]u8 = @splat(0x7d);
+    for (0..32) |i| {
+        _ = try w.append(io, i + 1, 0, "key", &payload, null);
+    }
+    const holder = try Reader.open(a, tmp.dir, io, 113);
+    defer holder.release();
+    var page: [Reader.page_bytes]u8 = undefined;
+    try disk.preadAll(w.file, io, &page, 0);
+    const record_len = entry.header_len + 3 + payload.len + entry.crc_len;
+
+    for ([_]bool{ false, true }) |page_source| {
+        for ([_]bool{ false, true }) |output_oom| {
+            var cache = BlockCache.init(a, io, 2 * Reader.page_bytes);
+            defer cache.deinit();
+            var raw = try cache.insertCopy(.{
+                .file_id = 113,
+                .offset = if (page_source) Reader.page_namespace else 0,
+            }, page[0..if (page_source) Reader.page_bytes else record_len]);
+            raw.release();
+            var failing = std.testing.FailingAllocator.init(a, .{ .fail_index = 0 });
+            var short: [payload.len - 1]u8 = @splat(0xa5);
+            const target = if (output_oom)
+                Target{ .allocator = failing.allocator() }
+            else
+                Target{ .buffer = &short };
+            try std.testing.expectError(
+                if (output_oom) error.OutOfMemory else error.BufferTooSmall,
+                holder.data.readValueToForScan(0, "key", payload.len, target, &cache, 8192),
+            );
+            try std.testing.expectEqual(output_oom, failing.has_induced_failure);
+            try std.testing.expectEqualSlices(u8, &(@as([payload.len - 1]u8, @splat(0xa5))), &short);
+            var promoted = cache.acquireVlog(.{ .file_id = 113, .offset = 0 }, null).?;
+            try std.testing.expect(promoted == .verified);
+            try std.testing.expectEqualSlices(u8, &payload, promoted.verified.value());
+            promoted.release();
+            cache.invalidateFile(113);
+            try std.testing.expectEqual(@as(usize, 0), cache.stats().bytes);
+        }
+    }
+}
+
+test "reader scan cache: size boundary point reads and disabled admission preserve policy" {
+    const a = std.testing.allocator;
+    const io = Io{ .backend = std.testing.io };
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var w = try @import("writer.zig").Writer.create(tmp.dir, io, 114, 1 << 20);
+    defer w.close(io);
+    const payload: [4096]u8 = @splat(0x2e);
+    var offsets: [2]u64 = undefined;
+    for ([_]usize{ 4095, 4096 }, 0..) |len, i| {
+        offsets[i] = (try w.append(io, i + 1, 0, "key", payload[0..len], null)).offset;
+    }
+    for (0..32) |i| {
+        _ = try w.append(io, i + 3, 0, "key", &payload, null);
+    }
+    const holder = try Reader.open(a, tmp.dir, io, 114);
+    defer holder.release();
+    var page: [Reader.page_bytes]u8 = undefined;
+    try disk.preadAll(w.file, io, &page, 0);
+    var output: [payload.len]u8 = undefined;
+    const Case = struct {
+        value_len: usize = 4096,
+        scan: bool = true,
+        max_record_bytes: usize = 8192,
+        use_cache: bool = true,
+        budget: usize = 2 * Reader.page_bytes,
+        promoted: bool = false,
+    };
+    const cases = [_]Case{
+        .{ .value_len = 4095 },
+        .{ .promoted = true },
+        .{ .scan = false },
+        .{ .max_record_bytes = 0 },
+        .{ .max_record_bytes = entry.header_len + 3 + 4096 + entry.crc_len - 1 },
+        .{ .use_cache = false },
+        .{ .budget = 0 },
+        .{ .budget = entry.header_len + 3 + 4096 + entry.crc_len - 1 },
+    };
+
+    for (cases) |case| {
+        for ([_]bool{ false, true }) |page_source| {
+            var cache = BlockCache.init(a, io, case.budget);
+            defer cache.deinit();
+            const offset = offsets[@intFromBool(case.value_len == 4096)];
+            const record_len = entry.header_len + 3 + case.value_len + entry.crc_len;
+            const key = @import("../cache/block_cache.zig").Key{
+                .file_id = 114,
+                .offset = offset,
+            };
+            if (case.budget >= Reader.page_bytes) {
+                const start: usize = @intCast(offset);
+                var raw = try cache.insertCopy(.{
+                    .file_id = 114,
+                    .offset = if (page_source) Reader.page_namespace else offset,
+                }, if (page_source) &page else page[start..][0..record_len]);
+                raw.release();
+            }
+            const checks = holder.data.validation_checks.load(.monotonic);
+            for (0..2) |_| {
+                const target = Target{ .buffer = &output };
+                const selected_cache: ?*BlockCache = if (case.use_cache) &cache else null;
+                const result = if (case.scan)
+                    try holder.data.readValueToForScan(
+                        offset,
+                        "key",
+                        case.value_len,
+                        target,
+                        selected_cache,
+                        case.max_record_bytes,
+                    )
+                else
+                    try holder.data.readValueTo(
+                        offset,
+                        "key",
+                        case.value_len,
+                        target,
+                        selected_cache,
+                        case.max_record_bytes,
+                    );
+                try std.testing.expectEqualSlices(u8, payload[0..case.value_len], result);
+            }
+            try std.testing.expectEqual(
+                checks + @as(usize, if (case.promoted) 1 else 2),
+                holder.data.validation_checks.load(.monotonic),
+            );
+            if (cache.acquireVlog(key, null)) |cached| {
+                var held = cached;
+                defer held.release();
+                try std.testing.expectEqual(case.promoted, held == .verified);
+            } else {
+                try std.testing.expect(!case.promoted);
+            }
+        }
+    }
 }
 
 test "reader pages: combined lookup prioritizes records and counts only page attempts" {

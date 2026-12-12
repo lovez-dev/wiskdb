@@ -74,7 +74,7 @@ pub const Manager = struct {
             // An acquired lease survives markClosing/retire; retire returns
             // FileBusy until this context releases it. Re-entry after a switch
             // always passes the closing gate again.
-            return self.holder.?.data.readValueTo(
+            return self.holder.?.data.readValueToForScan(
                 offset,
                 expected_key,
                 value_len,
