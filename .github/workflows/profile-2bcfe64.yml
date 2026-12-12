@@ -8,6 +8,10 @@ on:
 permissions:
   contents: read
 
+
+defaults:
+  run:
+    shell: bash
 concurrency:
   group: profile-2bcfe64-${{ github.ref }}
   cancel-in-progress: false
