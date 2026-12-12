@@ -294,7 +294,10 @@ fn sled_lock_is_transient(error: &io::Error, lock_path: &std::path::Path) -> boo
         return false;
     }
     let message = error.to_string();
-    let prefix = format!("could not acquire lock on {:?}: ", lock_path.to_string_lossy());
+    let prefix = format!(
+        "could not acquire lock on {:?}: ",
+        lock_path.to_string_lossy()
+    );
     let Some(cause) = message.strip_prefix(&prefix) else {
         return false;
     };
@@ -943,9 +946,15 @@ mod tests {
     fn sled_lock_retry_never_retries_other_errors() {
         let lock_path = std::path::Path::new("fixture/db");
         let cause = io::Error::from(io::ErrorKind::WouldBlock);
-        let prefix = format!("could not acquire lock on {:?}: ", lock_path.to_string_lossy());
+        let prefix = format!(
+            "could not acquire lock on {:?}: ",
+            lock_path.to_string_lossy()
+        );
         let cases = [
-            (io::ErrorKind::PermissionDenied, format!("{prefix}{cause:?}")),
+            (
+                io::ErrorKind::PermissionDenied,
+                format!("{prefix}{cause:?}"),
+            ),
             (io::ErrorKind::Other, "unrelated WouldBlock".to_owned()),
             (
                 io::ErrorKind::Other,
@@ -955,7 +964,10 @@ mod tests {
             (io::ErrorKind::Other, format!("{prefix}{cause:?} trailing")),
             (
                 io::ErrorKind::Other,
-                format!("{prefix}{:?}", io::Error::from(io::ErrorKind::PermissionDenied)),
+                format!(
+                    "{prefix}{:?}",
+                    io::Error::from(io::ErrorKind::PermissionDenied)
+                ),
             ),
             (
                 io::ErrorKind::Other,
