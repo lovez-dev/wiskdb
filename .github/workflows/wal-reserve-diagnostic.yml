@@ -1,0 +1,58 @@
+name: WAL reservation diagnostic
+
+on:
+  push:
+    branches: [perf/linux-wal-reserve]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: wal-reserve-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  paired:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 25
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          fetch-depth: 0
+      - uses: mlugg/setup-zig@d1434d08867e3ee9daa34448df10607b98908d29 # v2
+        with:
+          version: 0.17.1
+      - name: Build exact baseline
+        run: |
+          git worktree add --detach "$RUNNER_TEMP/wal-baseline" 0e693036304b01c3fca360338de59625973d4126
+          cd "$RUNNER_TEMP/wal-baseline"
+          zig build bench -Doptimize=fast --prefix "$RUNNER_TEMP/wal-baseline-bin"
+      - name: Validate candidate replay and benchmark checks
+        run: |
+          zig fmt --check src/wal/writer.zig
+          zig build test -Doptimize=safe -Dtest-filter='writer:' --summary all
+          zig build test-bench -Doptimize=safe
+          python3 -m unittest discover -s scripts -p 'test_benchmark.py'
+          python3 -m py_compile scripts/wal_reserve_diagnostic.py
+      - name: Build candidate with identical settings
+        run: zig build bench -Doptimize=fast --prefix "$RUNNER_TEMP/wal-candidate-bin"
+      - name: Run seven interleaved Linux pairs
+        run: |
+          python3 scripts/wal_reserve_diagnostic.py \
+            --baseline "$RUNNER_TEMP/wal-baseline-bin/bin/wiskdb-bench" \
+            --candidate "$RUNNER_TEMP/wal-candidate-bin/bin/wiskdb-bench"
+      - name: Publish diagnostic summary
+        if: always()
+        run: |
+          if [ -f out/wal-reserve/summary.md ]; then
+            cat out/wal-reserve/summary.md >> "$GITHUB_STEP_SUMMARY"
+          fi
+      - name: Retain raw diagnostic evidence
+        if: always()
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        with:
+          name: wal-reserve-${{ github.sha }}
+          path: out/wal-reserve/
+          retention-days: 14
+          if-no-files-found: warn

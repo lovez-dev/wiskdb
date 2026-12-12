@@ -17,6 +17,8 @@ const encodeHeader = wf.encodeHeader;
 pub const Wal = struct {
     file: disk.File,
     end: u64,
+    reserved_length: u64 = 0,
+    reserve_disabled: bool = false,
     directory_dirty: bool,
 
     /// Fresh file for a new generation; `exclusive` refuses to clobber an
@@ -71,6 +73,7 @@ pub const Wal = struct {
         std.debug.assert(payload.len > 0 and payload.len <= max_payload_len);
         var record: [8192]u8 = undefined;
         const overhead = 2 * frame_header_len + 8;
+        self.reserve(io, payload.len + overhead);
         if (payload.len > record.len - overhead) {
             try self.append(io, .full, payload);
             return self.appendSynced(io, synced_seq);
@@ -90,6 +93,22 @@ pub const Wal = struct {
         const len = payload.len + overhead;
         try disk.pwriteAll(self.file, io, record[0..len], self.end);
         self.end += len;
+    }
+
+    // Diagnostic only: grow logical EOF in bounded chunks without changing the
+    // frame format or logical append offset. This does not allocate disk extents.
+    fn reserve(self: *Wal, io: Io, additional: usize) void {
+        if (self.reserve_disabled) return;
+        const required = std.math.add(u64, self.end, additional) catch return;
+        if (required <= self.reserved_length) return;
+        const chunk = 32 * 1024 * 1024;
+        const rounded = std.math.add(u64, required, chunk - 1) catch return;
+        const capacity = rounded / chunk * chunk;
+        self.file.setLength(io.backend, capacity) catch {
+            self.reserve_disabled = true;
+            return;
+        };
+        self.reserved_length = capacity;
     }
 
     pub fn appendSynced(self: *Wal, io: Io, synced_seq: u64) Io.file.WritePositionalError!void {
@@ -115,9 +134,16 @@ pub const Wal = struct {
     pub fn truncateTo(self: *Wal, io: Io, new_end: u64) Io.file.SetLengthError!void {
         try self.file.setLength(io.backend, new_end);
         self.end = new_end;
+        self.reserved_length = new_end;
     }
 
     pub fn close(self: *Wal, io: Io) void {
+        if (self.reserved_length > self.end) {
+            const actual_length = self.file.length(io.backend) catch 0;
+            if (actual_length > self.end) {
+                self.file.setLength(io.backend, self.end) catch {};
+            }
+        }
         self.file.close(io.backend);
     }
 };
@@ -199,6 +225,42 @@ test "writer: combined append failure retains its previous end and can roll back
     try wal.appendWithSynced(io, "after", 3);
     var buf: [64]u8 = undefined;
     var replay = @import("reader.zig").Replay.init(wal.file, &buf);
+    try std.testing.expectEqualStrings("before", (try replay.next(io)).?.batch);
+    try std.testing.expectEqual(@as(u64, 1), (try replay.next(io)).?.synced);
+    try std.testing.expectEqualStrings("after", (try replay.next(io)).?.batch);
+    try std.testing.expectEqual(@as(u64, 3), (try replay.next(io)).?.synced);
+    try std.testing.expect((try replay.next(io)) == null);
+}
+
+test "writer: diagnostic reserved zero tail replays and trims at close" {
+    const io = Io{ .backend = std.testing.io };
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var wal = try Wal.create(tmp.dir, io, "reserved.wal");
+    var closed = false;
+    defer if (!closed) wal.close(io);
+    try wal.appendWithSynced(io, "before", 1);
+    try wal.sync(io);
+    try std.testing.expectEqual(@as(u64, 32 * 1024 * 1024), try wal.file.length(io.backend));
+    var scratch: [64]u8 = undefined;
+    var replay = @import("reader.zig").Replay.init(wal.file, &scratch);
+    try std.testing.expectEqualStrings("before", (try replay.next(io)).?.batch);
+    try std.testing.expectEqual(@as(u64, 1), (try replay.next(io)).?.synced);
+    try std.testing.expect((try replay.next(io)) == null);
+    try std.testing.expectEqual(wal.end, replay.truncate_at);
+
+    const boundary = wal.end;
+    try wal.appendWithSynced(io, "rollback", 2);
+    try wal.truncateTo(io, boundary);
+    try std.testing.expectEqual(boundary, try wal.file.length(io.backend));
+    try wal.appendWithSynced(io, "after", 3);
+    const logical_end = wal.end;
+    wal.close(io);
+    closed = true;
+    const reopened = try tmp.dir.openFile(io.backend, "reserved.wal", .{});
+    defer reopened.close(io.backend);
+    try std.testing.expectEqual(logical_end, try reopened.length(io.backend));
+    replay = @import("reader.zig").Replay.init(reopened, &scratch);
     try std.testing.expectEqualStrings("before", (try replay.next(io)).?.batch);
     try std.testing.expectEqual(@as(u64, 1), (try replay.next(io)).?.synced);
     try std.testing.expectEqualStrings("after", (try replay.next(io)).?.batch);
