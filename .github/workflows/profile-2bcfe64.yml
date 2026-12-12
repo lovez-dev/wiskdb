@@ -1,0 +1,51 @@
+name: Diagnose exact 2bcfe64 readrandom
+
+on:
+  push:
+    branches: [perf/profile-2bcfe64]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: profile-2bcfe64-${{ github.ref }}
+  cancel-in-progress: false
+
+jobs:
+  profile:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 40
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
+        with:
+          fetch-depth: 0
+      - uses: mlugg/setup-zig@d1434d08867e3ee9daa34448df10607b98908d29
+        with:
+          version: 0.17.1
+      - name: Install supported Linux profiler
+        run: |
+          mkdir -p tmp/profile-2bcfe64-evidence
+          sudo apt-get update > tmp/profile-2bcfe64-evidence/apt-update.log 2>&1
+          sudo apt-get install -y linux-tools-generic > tmp/profile-2bcfe64-evidence/apt-install.log 2>&1
+      - name: Check diagnostic formatting and Safe benchmark self-tests
+        run: |
+          zig fmt --check profile.build.zig benchmarks/profile_2bcfe64.zig
+          zig build --build-file profile.build.zig test-bench -Doptimize=safe --summary all 2>&1 | tee tmp/profile-2bcfe64-evidence/self-test.log
+      - name: Build exact Fast diagnostic binary
+        run: zig build --build-file profile.build.zig bench -Doptimize=fast --summary all 2>&1 | tee tmp/profile-2bcfe64-evidence/build.log
+      - name: Profile separate original single-pass processes
+        run: python3 scripts/profile_2bcfe64.py
+      - name: Retain source identity, exact binary and complete raw evidence
+        if: always()
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
+        with:
+          name: profile-2bcfe64-${{ github.run_id }}
+          path: |
+            tmp/profile-2bcfe64-evidence/
+            zig-out/bin/wiskdb-bench
+            benchmarks/profile_2bcfe64.zig
+            profile.build.zig
+            scripts/profile_2bcfe64.py
+          retention-days: 14
+          if-no-files-found: warn
