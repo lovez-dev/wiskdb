@@ -82,6 +82,12 @@ pub const Shard = struct {
     pub fn acquire(self: *Shard, key: Key) ?Handle {
         var guard = self.lookup_profile.lock(&self.mutex, self.io);
         defer guard.unlock();
+        return self.acquireLocked(key);
+    }
+
+    // Caller owns the shard mutex; each attempted key retains normal hit/miss,
+    // pinning and LRU semantics even when two lookups share one critical section.
+    fn acquireLocked(self: *Shard, key: Key) ?Handle {
         if (self.map.get(key)) |entry| {
             self.hits += 1;
             entry.refs += 1;
@@ -244,6 +250,39 @@ pub const BlockCache = struct {
         return self.shards[self.shardIndex(key)].acquire(key);
     }
 
+    pub const EitherHandle = struct {
+        choice: enum { primary, secondary },
+        handle: Handle,
+    };
+
+    /// Try primary, then secondary only on a miss. The selected handle has the
+    /// usual ownership contract. Shared-shard lookups take one mutex; different
+    /// shards are visited sequentially, so no two shard locks are held together.
+    pub fn acquireEither(self: *BlockCache, primary: Key, secondary: Key) ?EitherHandle {
+        const primary_index = self.shardIndex(primary);
+        const secondary_index = self.shardIndex(secondary);
+        if (primary_index != secondary_index) {
+            if (self.shards[primary_index].acquire(primary)) |handle| {
+                return .{ .choice = .primary, .handle = handle };
+            }
+            if (self.shards[secondary_index].acquire(secondary)) |handle| {
+                return .{ .choice = .secondary, .handle = handle };
+            }
+            return null;
+        }
+
+        const shard = &self.shards[primary_index];
+        var guard = shard.lookup_profile.lock(&shard.mutex, shard.io);
+        defer guard.unlock();
+        if (shard.acquireLocked(primary)) |handle| {
+            return .{ .choice = .primary, .handle = handle };
+        }
+        if (shard.acquireLocked(secondary)) |handle| {
+            return .{ .choice = .secondary, .handle = handle };
+        }
+        return null;
+    }
+
     /// Immutable shard budgets can be checked without locking. Admission callers
     /// can bypass zero budgets and entries that cannot fit even in an empty shard.
     pub fn canStore(self: *const BlockCache, key: Key, len: usize) bool {
@@ -330,6 +369,141 @@ pub const BlockCache = struct {
         total.max_hold_ns = @max(total.max_hold_ns, source.max_hold_ns);
     }
 };
+
+test "block cache: acquire either preserves priority statistics and shard lock counts" {
+    for ([_]usize{ 1, 4 }) |shard_count| {
+        var cache = BlockCache.initSharded(
+            std.testing.allocator,
+            .{ .backend = std.testing.io },
+            1024,
+            shard_count,
+        );
+        defer cache.deinit();
+        cache.enableProfiling(true);
+        const primary = Key{ .file_id = 1, .offset = 0 };
+        for ([_]bool{ false, true }) |different| {
+            if (different and shard_count == 1) continue;
+            var secondary = Key{ .file_id = 2, .offset = 0 };
+            while ((cache.shardIndex(primary) != cache.shardIndex(secondary)) != different) {
+                secondary.offset += 1;
+            }
+            cache.invalidateFile(1);
+            cache.invalidateFile(2);
+            const before = cache.stats();
+            const locks_before = cache.profiles().lookup.acquisitions;
+            try std.testing.expect(cache.acquireEither(primary, secondary) == null);
+            var inserted = try cache.insertCopy(secondary, "secondary");
+            inserted.release();
+            var second = cache.acquireEither(primary, secondary).?;
+            try std.testing.expectEqual(.secondary, second.choice);
+            try std.testing.expectEqualStrings("secondary", second.handle.bytes());
+            second.handle.release();
+            inserted = try cache.insertCopy(primary, "primary");
+            inserted.release();
+            var first = cache.acquireEither(primary, secondary).?;
+            try std.testing.expectEqual(.primary, first.choice);
+            try std.testing.expectEqualStrings("primary", first.handle.bytes());
+            first.handle.release();
+            const after = cache.stats();
+            try std.testing.expectEqual(@as(u64, 2), after.hits - before.hits);
+            try std.testing.expectEqual(@as(u64, 3), after.misses - before.misses);
+            const expected_locks: u64 = if (different) 5 else 3;
+            try std.testing.expectEqual(
+                expected_locks,
+                cache.profiles().lookup.acquisitions - locks_before,
+            );
+        }
+    }
+}
+
+test "block cache: acquire either pins and promotes the selected entry" {
+    var cache = BlockCache.init(std.testing.allocator, .{ .backend = std.testing.io }, 8);
+    defer cache.deinit();
+    const first = Key{ .file_id = 1, .offset = 0 };
+    const second = Key{ .file_id = 2, .offset = 0 };
+    var inserted = try cache.insertCopy(first, "aaaa");
+    inserted.release();
+    inserted = try cache.insertCopy(second, "bbbb");
+    inserted.release();
+    var held = cache.acquireEither(.{ .file_id = 0, .offset = 0 }, first).?;
+    cache.invalidateFile(1);
+    inserted = try cache.insertCopy(.{ .file_id = 3, .offset = 0 }, "cccc");
+    inserted.release();
+    try std.testing.expect(cache.acquire(second) == null);
+    try std.testing.expectEqualStrings("aaaa", held.handle.bytes());
+    held.handle.release();
+    cache.invalidateFile(1);
+    try std.testing.expect(cache.acquire(first) == null);
+}
+
+test "block cache: acquire either overlapping shard orders never nest locks" {
+    const Context = struct {
+        cache: *BlockCache,
+        primary: Key,
+        secondary: Key,
+        start: *std.atomic.Value(bool),
+        failure: ?anyerror = null,
+
+        fn run(self: *@This()) void {
+            while (!self.start.load(.acquire)) std.atomic.spinLoopHint();
+            self.exercise() catch |err| {
+                self.failure = err;
+            };
+        }
+
+        fn exercise(self: *@This()) !void {
+            for (0..512) |_| {
+                var selected = self.cache.acquireEither(self.primary, self.secondary).?;
+                defer selected.handle.release();
+                try std.testing.expectEqual(.secondary, selected.choice);
+                try std.testing.expectEqualStrings("held", selected.handle.bytes());
+            }
+        }
+    };
+    var cache = BlockCache.initSharded(
+        std.testing.allocator,
+        .{ .backend = std.testing.io },
+        1024,
+        4,
+    );
+    defer cache.deinit();
+    var missing: [2]Key = .{ .{ .file_id = 1, .offset = 0 }, .{ .file_id = 1, .offset = 1 } };
+    while (cache.shardIndex(missing[0]) == cache.shardIndex(missing[1])) {
+        missing[1].offset += 1;
+    }
+    var present: [2]Key = undefined;
+    for (&present, missing) |*key, absent| {
+        key.* = .{ .file_id = 2, .offset = 0 };
+        while (cache.shardIndex(key.*) != cache.shardIndex(absent)) key.offset += 1;
+        var held = try cache.insertCopy(key.*, "held");
+        held.release();
+    }
+    var start = std.atomic.Value(bool).init(false);
+    var contexts: [4]Context = undefined;
+    var threads: [4]std.Thread = undefined;
+    var started: usize = 0;
+    {
+        defer {
+            start.store(true, .release);
+            for (threads[0..started]) |thread| thread.join();
+        }
+        for (&contexts, 0..) |*context, i| {
+            context.* = .{
+                .cache = &cache,
+                .primary = missing[i % 2],
+                .secondary = present[1 - i % 2],
+                .start = &start,
+            };
+            threads[i] = try std.Thread.spawn(.{}, Context.run, .{context});
+            started += 1;
+        }
+    }
+    for (contexts[0..started]) |context| {
+        if (context.failure) |err| return err;
+    }
+    try std.testing.expectEqual(@as(u64, 2048), cache.stats().hits);
+    try std.testing.expectEqual(@as(u64, 2048), cache.stats().misses);
+}
 
 test "cache admission respects zero and per-shard byte budgets" {
     var cache = BlockCache.initSharded(

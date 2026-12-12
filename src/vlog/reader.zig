@@ -32,6 +32,10 @@ pub const Reader = struct {
     page_lookups: std.atomic.Value(usize) = .init(0),
     page_hits: std.atomic.Value(usize) = .init(0),
     page_disabled: std.atomic.Value(bool) = .init(false),
+    // Approximate sequential-read hint: low 48 bits hold the last aligned end,
+    // high 16 bits hold a saturating streak. Races can only change read-ahead
+    // admission; cached bytes and requested records are still fully validated.
+    sequential_hint: std.atomic.Value(u64) = .init(0),
 
     const page_bytes = 64 * 1024;
     const page_namespace: u64 = 1 << 63;
@@ -92,18 +96,26 @@ pub const Reader = struct {
         };
         const cache_enabled = cache != null and max_record_bytes != 0 and
             record_len <= max_record_bytes;
-        if (cache_enabled and cache.?.canStore(cache_key, 1)) {
+        var record_checked = false;
+        if (cache_enabled and record_len <= 8192) {
+            switch (try self.readValueFromPage(
+                offset,
+                expected_key,
+                value_len,
+                target,
+                cache.?,
+            )) {
+                .value => |value| return value,
+                .fallback => record_checked = true,
+                .ineligible => {},
+            }
+        }
+        if (!record_checked and cache_enabled and cache.?.canStore(cache_key, 1)) {
             if (cache.?.acquire(cache_key)) |cached| {
                 var held = cached;
                 defer held.release();
                 const value = try validatedValue(held.bytes(), expected_key, value_len);
                 return target.copy(value);
-            }
-        }
-
-        if (cache_enabled and record_len <= 8192) {
-            if (try self.readValueFromPage(offset, expected_key, value_len, target, cache.?)) |value| {
-                return value;
             }
         }
 
@@ -150,6 +162,28 @@ pub const Reader = struct {
         return result;
     }
 
+    fn observeSequential(self: *Reader, offset: u64, record_len: usize) !bool {
+        const end = std.math.add(u64, offset, record_len) catch return error.VLogCorrupted;
+        const aligned_end = (std.math.add(u64, end, entry.entry_align - 1) catch
+            return error.VLogCorrupted) & ~@as(u64, entry.entry_align - 1);
+        const end_mask = (@as(u64, 1) << 48) - 1;
+        if (aligned_end > end_mask) return error.VLogCorrupted;
+        const previous = self.sequential_hint.load(.monotonic);
+        const previous_streak: u16 = @intCast(previous >> 48);
+        const streak: u16 = if (previous_streak != 0 and (previous & end_mask) == offset)
+            previous_streak +| 1
+        else
+            1;
+        self.sequential_hint.store((@as(u64, streak) << 48) | aligned_end, .monotonic);
+        return streak >= 8;
+    }
+
+    const PageResult = union(enum) {
+        ineligible,
+        fallback,
+        value: []const u8,
+    };
+
     /// Raw page snapshots occupy the existing cache budget. Only the requested
     /// record is trusted, after header, exact lengths, key and payload CRC checks;
     /// padding, orphan records and other page bytes are never interpreted here.
@@ -162,39 +196,62 @@ pub const Reader = struct {
         value_len: usize,
         target: Target,
         cache: *BlockCache,
-    ) !?[]const u8 {
+    ) !PageResult {
+        // Observe crossing records too: their exact-read fallback must not break
+        // a real sequential run at a page boundary. Large records never get here.
+        const sequential = try self.observeSequential(
+            offset,
+            entry.header_len + expected_key.len + value_len + entry.crc_len,
+        );
         const page_offset = offset & ~@as(u64, page_bytes - 1);
         const start: usize = @intCast(offset - page_offset);
         const record_len = entry.header_len + expected_key.len + value_len + entry.crc_len;
         if (record_len > page_bytes - start or
             page_offset + page_bytes > self.read_ahead_extent)
         {
-            return null;
+            return .ineligible;
         }
         const key = @import("../cache/block_cache.zig").Key{
             .file_id = self.file_id,
             .offset = page_namespace | page_offset,
         };
-        if (!cache.canStore(key, page_bytes)) return null;
-        if (self.page_disabled.load(.monotonic)) return null;
-        const lookups = self.page_lookups.fetchAdd(1, .monotonic);
-        if (lookups >= 1024 and self.page_hits.load(.monotonic) < lookups / 2) {
-            self.page_disabled.store(true, .monotonic);
-            return null;
+        if (!cache.canStore(key, page_bytes)) return .ineligible;
+        var disabled = self.page_disabled.load(.monotonic);
+        if (!disabled) {
+            const lookups = self.page_lookups.load(.monotonic);
+            if (lookups >= 1024 and self.page_hits.load(.monotonic) < lookups / 2) {
+                self.page_disabled.store(true, .monotonic);
+                disabled = true;
+            }
         }
-        if (cache.acquire(key)) |cached| {
-            _ = self.page_hits.fetchAdd(1, .monotonic);
-            var held = cached;
+        // A sequential exception is local to this streak. Never globally enable
+        // speculative admissions again after a low-reuse working set disables them.
+        if (disabled and !sequential) return .ineligible;
+        const record_key = @import("../cache/block_cache.zig").Key{
+            .file_id = self.file_id,
+            .offset = offset,
+        };
+        // A record hit suppresses the page lookup and its admission counters.
+        // The discriminator identifies the byte layout without interpreting data.
+        if (cache.acquireEither(record_key, key)) |cached| {
+            var held = cached.handle;
             defer held.release();
+            if (cached.choice == .primary) {
+                const value = try validatedValue(held.bytes(), expected_key, value_len);
+                return .{ .value = try target.copy(value) };
+            }
+            _ = self.page_lookups.fetchAdd(1, .monotonic);
+            _ = self.page_hits.fetchAdd(1, .monotonic);
             const bytes = held.bytes();
             // Defensive fallback also permits a future partial-page admission
             // policy: a cached prefix must never reject a legitimate append.
-            if (bytes.len < start + record_len) return null;
+            if (bytes.len < start + record_len) return .fallback;
             const value = try validatedValue(bytes[start..][0..record_len], expected_key, value_len);
-            return try target.copy(value);
+            return .{ .value = try target.copy(value) };
         }
+        _ = self.page_lookups.fetchAdd(1, .monotonic);
 
-        const page = self.allocator.alloc(u8, page_bytes) catch return null;
+        const page = self.allocator.alloc(u8, page_bytes) catch return .fallback;
         var transferred = false;
         defer if (!transferred) self.allocator.free(page);
         // Read-ahead is best effort: a fault outside the requested record must
@@ -207,8 +264,8 @@ pub const Reader = struct {
             try disk.preadAll(self.file, self.io, &.{}, offset);
         }
         const got = self.file.readPositionalAll(self.io.backend, page, page_offset) catch
-            return null;
-        if (got != page.len) return null;
+            return .fallback;
+        if (got != page.len) return .fallback;
         const value = try validatedValue(page[start..][0..record_len], expected_key, value_len);
         const result = try target.copy(value);
         transferred = true; // insertOwned consumes page on errors and duplicate races.
@@ -216,9 +273,9 @@ pub const Reader = struct {
             .data = page,
             .allocation = page,
             .allocator = self.allocator,
-        }) catch return result;
+        }) catch return .{ .value = result };
         held.release();
-        return result;
+        return .{ .value = result };
     }
 
     fn validatedValue(
@@ -551,6 +608,254 @@ pub const Reader = struct {
 
     pub const Holder = refcount.RefCounted(Reader, destroy);
 };
+
+test "reader pages: combined lookup prioritizes records and counts only page attempts" {
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const a = std.testing.allocator;
+    const io = Io{ .backend = std.testing.io };
+    var w = try @import("writer.zig").Writer.create(tmp.dir, io, 93, 1 << 20);
+    defer w.close(io);
+    const payload: [4096]u8 = @splat(0x4d);
+    const pointer = try w.append(io, 1, 0, "key", &payload, null);
+    for (0..31) |i| _ = try w.append(io, i + 2, 0, "key", &payload, null);
+    const holder = try Reader.open(a, tmp.dir, io, 93);
+    defer holder.release();
+    var cache = BlockCache.init(a, io, 1 << 20);
+    defer cache.deinit();
+    cache.enableProfiling(true);
+    var page: [Reader.page_bytes]u8 = undefined;
+    try disk.preadAll(w.file, io, &page, 0);
+    const record_len = entry.header_len + 3 + payload.len + entry.crc_len;
+    const record_key = @import("../cache/block_cache.zig").Key{
+        .file_id = 93,
+        .offset = pointer.offset,
+    };
+    const page_key = @import("../cache/block_cache.zig").Key{
+        .file_id = 93,
+        .offset = Reader.page_namespace,
+    };
+    var record = try cache.insertCopy(record_key, page[0..record_len]);
+    record.release();
+    // A corrupt page must not be consulted when the primary record is present.
+    page[entry.header_len + 3] ^= 1;
+    var cached_page = try cache.insertCopy(page_key, &page);
+    cached_page.release();
+    var output: [payload.len]u8 = undefined;
+    try std.testing.expectEqualSlices(u8, &payload, try holder.data.readValueTo(
+        pointer.offset,
+        "key",
+        payload.len,
+        .{ .buffer = &output },
+        &cache,
+        8192,
+    ));
+    try std.testing.expectEqual(@as(usize, 0), holder.data.page_lookups.load(.monotonic));
+    try std.testing.expectEqual(@as(u64, 1), cache.stats().hits);
+    try std.testing.expectEqual(@as(u64, 0), cache.stats().misses);
+    try std.testing.expectEqual(@as(u64, 1), cache.profiles().lookup.acquisitions);
+
+    // Conversely, a malformed primary record cannot hide behind a valid page.
+    cache.invalidateFile(93);
+    page[entry.header_len + 3] ^= 1;
+    cached_page = try cache.insertCopy(page_key, &page);
+    cached_page.release();
+    page[entry.header_len + 3] ^= 1;
+    record = try cache.insertCopy(record_key, page[0..record_len]);
+    record.release();
+    var failing = std.testing.FailingAllocator.init(a, .{ .fail_index = 0 });
+    try std.testing.expectError(error.VLogCorrupted, holder.data.readValueTo(
+        pointer.offset,
+        "key",
+        payload.len,
+        .{ .allocator = failing.allocator() },
+        &cache,
+        8192,
+    ));
+    try std.testing.expect(!failing.has_induced_failure);
+    try std.testing.expectEqual(@as(usize, 0), holder.data.page_lookups.load(.monotonic));
+
+    cache.invalidateFile(93);
+    var last_lookups = cache.profiles().lookup.acquisitions;
+    _ = try holder.data.readValueTo(0, "key", payload.len, .{ .buffer = &output }, &cache, 8192);
+    try std.testing.expectEqual(@as(u64, 1), cache.profiles().lookup.acquisitions - last_lookups);
+    try std.testing.expectEqual(@as(usize, 1), holder.data.page_lookups.load(.monotonic));
+    try std.testing.expectEqual(@as(usize, 0), holder.data.page_hits.load(.monotonic));
+    last_lookups = cache.profiles().lookup.acquisitions;
+    _ = try holder.data.readValueTo(0, "key", payload.len, .{ .buffer = &output }, &cache, 8192);
+    try std.testing.expectEqual(@as(u64, 1), cache.profiles().lookup.acquisitions - last_lookups);
+    try std.testing.expectEqual(@as(usize, 2), holder.data.page_lookups.load(.monotonic));
+    try std.testing.expectEqual(@as(usize, 1), holder.data.page_hits.load(.monotonic));
+
+    // A disabled page policy retains the ordinary record-cache lookup path.
+    holder.data.page_disabled.store(true, .monotonic);
+    cache.invalidateFile(93);
+    const before = cache.stats();
+    _ = try holder.data.readValueTo(0, "key", payload.len, .{ .buffer = &output }, &cache, 8192);
+    _ = try holder.data.readValueTo(0, "key", payload.len, .{ .buffer = &output }, &cache, 8192);
+    try std.testing.expectEqual(@as(u64, 1), cache.stats().hits - before.hits);
+    try std.testing.expectEqual(@as(u64, 1), cache.stats().misses - before.misses);
+    try std.testing.expectEqual(@as(usize, 2), holder.data.page_lookups.load(.monotonic));
+}
+
+test "reader pages: disabled low reuse permits only bounded contiguous streaks" {
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const a = std.testing.allocator;
+    const io = Io{ .backend = std.testing.io };
+    var w = try @import("writer.zig").Writer.create(tmp.dir, io, 94, 1 << 20);
+    defer w.close(io);
+    const payload: [4096]u8 = @splat(0x4e);
+    var offsets: [80]u64 = undefined;
+    for (&offsets, 0..) |*offset, i| {
+        offset.* = (try w.append(io, i, 0, "key", &payload, null)).offset;
+    }
+    const holder = try Reader.open(a, tmp.dir, io, 94);
+    defer holder.release();
+    var cache = BlockCache.init(a, io, 1 << 20);
+    defer cache.deinit();
+    var output: [payload.len]u8 = undefined;
+    // Model the existing low-reuse observations without 1024 extra disk reads.
+    holder.data.page_lookups.store(1024, .monotonic);
+    for (0..64) |i| {
+        const offset = offsets[(i * 17) % 64];
+        try std.testing.expectEqualSlices(u8, &payload, try holder.data.readValueTo(
+            offset,
+            "key",
+            payload.len,
+            .{ .buffer = &output },
+            &cache,
+            8192,
+        ));
+    }
+    try std.testing.expect(holder.data.page_disabled.load(.monotonic));
+    try std.testing.expectEqual(@as(usize, 1024), holder.data.page_lookups.load(.monotonic));
+    cache.invalidateFile(94);
+
+    for (offsets[0..64], 0..) |offset, i| {
+        try std.testing.expectEqualSlices(u8, &payload, try holder.data.readValueTo(
+            offset,
+            "key",
+            payload.len,
+            .{ .buffer = &output },
+            &cache,
+            8192,
+        ));
+        if (i < 7) {
+            try std.testing.expectEqual(@as(usize, 1024), holder.data.page_lookups.load(.monotonic));
+        }
+    }
+    try std.testing.expect(holder.data.page_disabled.load(.monotonic));
+    // Crossing records stay in the streak, leaving at most the page-crossing
+    // records themselves on the exact-read path after the initial seven reads.
+    try std.testing.expect(holder.data.page_lookups.load(.monotonic) >= 1024 + 50);
+    try std.testing.expect(holder.data.page_hits.load(.monotonic) >= 45);
+    const after_sequential = holder.data.page_lookups.load(.monotonic);
+    for (0..64) |i| {
+        _ = try holder.data.readValueTo(
+            offsets[(i * 17) % 64],
+            "key",
+            payload.len,
+            .{ .buffer = &output },
+            &cache,
+            8192,
+        );
+    }
+    try std.testing.expectEqual(after_sequential, holder.data.page_lookups.load(.monotonic));
+}
+
+test "reader pages: sequential exception retains validation and allocation failure fallback" {
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const a = std.testing.allocator;
+    const io = Io{ .backend = std.testing.io };
+    var w = try @import("writer.zig").Writer.create(tmp.dir, io, 95, 1 << 20);
+    defer w.close(io);
+    const payload: [4096]u8 = @splat(0x4f);
+    for (0..32) |i| _ = try w.append(io, i, 0, "key", &payload, null);
+    const holder = try Reader.open(a, tmp.dir, io, 95);
+    defer holder.release();
+    const offset = entry.entryTotal(3, payload.len) * 7;
+    const key = @import("../cache/block_cache.zig").Key{
+        .file_id = 95,
+        .offset = Reader.page_namespace,
+    };
+    const Damage = enum { header_crc, lengths, payload_crc, key, none };
+    for (std.enums.values(Damage)) |damage| {
+        var cache = BlockCache.init(a, io, 1 << 20);
+        defer cache.deinit();
+        var page: [Reader.page_bytes]u8 = undefined;
+        try disk.preadAll(w.file, io, &page, 0);
+        const start: usize = @intCast(offset);
+        switch (damage) {
+            .header_crc => page[start + 32] ^= 1,
+            .lengths => entry.encodeHeader(page[start..][0..entry.header_len], 7, 0, 4, 4095),
+            .payload_crc => page[start + entry.header_len + 3] ^= 1,
+            .key, .none => {},
+        }
+        var held = try cache.insertCopy(key, &page);
+        held.release();
+        holder.data.page_disabled.store(true, .monotonic);
+        holder.data.sequential_hint.store((@as(u64, 7) << 48) | offset, .monotonic);
+        var failing = std.testing.FailingAllocator.init(a, .{ .fail_index = 0 });
+        const result = holder.data.readValueTo(
+            offset,
+            if (damage == .key) "bad" else "key",
+            payload.len,
+            .{ .allocator = failing.allocator() },
+            &cache,
+            8192,
+        );
+        try std.testing.expectError(
+            if (damage == .none) error.OutOfMemory else error.VLogCorrupted,
+            result,
+        );
+        try std.testing.expectEqual(damage == .none, failing.has_induced_failure);
+        try std.testing.expect(holder.data.page_disabled.load(.monotonic));
+    }
+
+    // Both speculative-page OOM and cache-entry OOM retain the exact validated
+    // record read. The caller's output does not depend on successful admission.
+    for ([_]bool{ false, true }) |fail_page| {
+        var failing = std.testing.FailingAllocator.init(a, .{ .fail_index = 0 });
+        var cache = BlockCache.init(failing.allocator(), io, 1 << 20);
+        defer cache.deinit();
+        holder.data.allocator = if (fail_page) std.testing.failing_allocator else a;
+        defer holder.data.allocator = a;
+        holder.data.sequential_hint.store((@as(u64, 7) << 48) | offset, .monotonic);
+        var output: [payload.len]u8 = undefined;
+        try std.testing.expectEqualSlices(u8, &payload, try holder.data.readValueTo(
+            offset,
+            "key",
+            payload.len,
+            .{ .buffer = &output },
+            &cache,
+            8192,
+        ));
+        try std.testing.expectEqual(@as(usize, 0), cache.stats().bytes);
+    }
+
+    // Invalid pointer arithmetic never updates the policy state, and saturation
+    // cannot wrap a long sequential streak back into the cold state.
+    var cache = BlockCache.init(a, io, 1 << 20);
+    defer cache.deinit();
+    const initial_hint = holder.data.sequential_hint.load(.monotonic);
+    var output: [payload.len]u8 = undefined;
+    for ([_]u64{ 1, @as(u64, std.math.maxInt(u32)) + 1, std.math.maxInt(u64) }) |bad| {
+        try std.testing.expectError(error.VLogCorrupted, holder.data.readValueTo(
+            bad,
+            "key",
+            payload.len,
+            .{ .buffer = &output },
+            &cache,
+            8192,
+        ));
+        try std.testing.expectEqual(initial_hint, holder.data.sequential_hint.load(.monotonic));
+    }
+    holder.data.sequential_hint.store((@as(u64, 65535) << 48) | offset, .monotonic);
+    try std.testing.expect(try holder.data.observeSequential(offset, 4140));
+    try std.testing.expectEqual(@as(u64, 65535), holder.data.sequential_hint.load(.monotonic) >> 48);
+}
 
 test "reader pages: neighboring records share reads and appends retain the record path" {
     var tmp = std.testing.tmpDir(.{});
