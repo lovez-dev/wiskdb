@@ -41,8 +41,10 @@ pub const Manager = struct {
     pub const ScanReadContext = struct {
         manager: *Manager,
         holder: ?*reader.Reader.Holder = null,
+        page_cursor: reader.ScanPageCursor = .{},
 
         pub fn deinit(self: *ScanReadContext) void {
+            self.page_cursor.clear();
             if (self.holder) |holder| {
                 holder.release();
             }
@@ -59,8 +61,10 @@ pub const Manager = struct {
             cache: ?*@import("../cache/block_cache.zig").BlockCache,
             max_record_bytes: usize,
         ) ![]const u8 {
+            errdefer self.page_cursor.clear();
             if (self.holder) |holder| {
                 if (holder.data.file_id != file_id) {
+                    self.page_cursor.clear();
                     holder.release();
                     self.holder = null;
                 }
@@ -74,13 +78,14 @@ pub const Manager = struct {
             // An acquired lease survives markClosing/retire; retire returns
             // FileBusy until this context releases it. Re-entry after a switch
             // always passes the closing gate again.
-            return self.holder.?.data.readValueTo(
+            return self.holder.?.data.readScanValueTo(
                 offset,
                 expected_key,
                 value_len,
                 target,
                 cache,
                 max_record_bytes,
+                &self.page_cursor,
             );
         }
     };
@@ -839,4 +844,90 @@ test "manager scan: read errors retain only the scoped lease and deinit releases
     }
     try m.retire(p.file_id);
     try std.testing.expect(!m.hasReader(p.file_id));
+}
+
+test "manager scan cursor: file switches and closing preserve one page and release before retirement" {
+    const a = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const io = Io{ .backend = std.testing.io };
+    var m = try Manager.open(a, tmp.dir, io, 1, min_file_size);
+    defer m.close(io);
+    const first = try m.append(io, 1, 0, "key", "value", null);
+    const filler: [4096]u8 = @splat(0x61);
+    for (0..17) |i| _ = try m.append(io, i + 2, 0, "pad", &filler, null);
+    var other = try writer.Writer.create(tmp.dir, io, 99, min_file_size);
+    defer other.close(io);
+    const second = try other.append(io, 1, 0, "two", "other", null);
+    for (0..17) |i| _ = try other.append(io, i + 2, 0, "pad", &filler, null);
+    var cache = @import("../cache/block_cache.zig").BlockCache.init(a, io, 1 << 20);
+    defer cache.deinit();
+    var context = Manager.ScanReadContext{ .manager = &m };
+    var output: [5]u8 = undefined;
+    {
+        defer context.deinit();
+        _ = try context.readValueTo(
+            first.file_id,
+            first.offset,
+            "key",
+            5,
+            .{ .buffer = &output },
+            &cache,
+            8192,
+        );
+        try std.testing.expect(context.page_cursor.page != null);
+        try std.testing.expectError(error.FileBusy, m.retire(first.file_id));
+        // The captured scan lease may finish even after the closing gate is set.
+        _ = try context.readValueTo(
+            first.file_id,
+            first.offset,
+            "key",
+            5,
+            .{ .buffer = &output },
+            &cache,
+            8192,
+        );
+        _ = try context.readValueTo(
+            second.file_id,
+            second.offset,
+            "two",
+            5,
+            .{ .buffer = &output },
+            &cache,
+            8192,
+        );
+        try m.retire(first.file_id);
+        cache.invalidateFile(first.file_id);
+        try std.testing.expectEqual(
+            @as(usize, @import("../cache/block_cache.zig").vlog_page_allocation_bytes),
+            cache.stats().bytes,
+        );
+        // A failed switch clears both the second page and reader before gating A.
+        try std.testing.expectError(error.FileClosing, context.readValueTo(
+            first.file_id,
+            first.offset,
+            "key",
+            5,
+            .{ .buffer = &output },
+            &cache,
+            8192,
+        ));
+        try std.testing.expect(context.holder == null);
+        try std.testing.expect(context.page_cursor.page == null);
+        cache.invalidateFile(second.file_id);
+        try std.testing.expectEqual(@as(usize, 0), cache.stats().bytes);
+        _ = try context.readValueTo(
+            second.file_id,
+            second.offset,
+            "two",
+            5,
+            .{ .buffer = &output },
+            &cache,
+            8192,
+        );
+        try std.testing.expectError(error.FileBusy, m.retire(second.file_id));
+    }
+    try m.retire(second.file_id);
+    cache.invalidateFile(second.file_id);
+    try std.testing.expectEqual(@as(usize, 0), cache.stats().bytes);
 }
