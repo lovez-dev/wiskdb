@@ -1,66 +1,42 @@
-name: Performance
+name: Diagnose 3e4691b current read paths
 
 on:
   push:
-    branches: [main]
-  pull_request:
+    branches: [perf/profile-3e4691b]
   workflow_dispatch:
 
 permissions:
   contents: read
 
-concurrency:
-  group: performance-${{ github.ref }}
-  cancel-in-progress: true
-
 jobs:
-  compare:
-    name: Matched Rust KV performance
+  profile:
     runs-on: ubuntu-24.04
-    timeout-minutes: 60
+    timeout-minutes: 30
     steps:
-      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
-      - uses: mlugg/setup-zig@d1434d08867e3ee9daa34448df10607b98908d29 # v2
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
+        with:
+          fetch-depth: 0
+      - uses: mlugg/setup-zig@d1434d08867e3ee9daa34448df10607b98908d29
         with:
           version: 0.17.1
-      - name: Select Rust toolchain
-        run: rustup default stable
-      - name: Record compilers
+      - name: Install Ubuntu profiler
         run: |
-          zig version
-          rustc --version --verbose
-          cargo --version
-      - name: Build optimized Zig benchmark
-        run: zig build bench -Doptimize=fast
-      - name: Test Zig benchmark validation
-        run: zig build test-bench -Doptimize=safe
-      - name: Check Rust formatting
-        run: cargo fmt --manifest-path benchmarks/rust/Cargo.toml --check
-      - name: Build Rust comparators
-        run: cargo build --release --locked --manifest-path benchmarks/rust/Cargo.toml
-      - name: Test Rust benchmark validation
-        run: cargo test --release --locked --manifest-path benchmarks/rust/Cargo.toml
-      - name: Run benchmark harness tests
-        run: python3 -m unittest discover -s scripts -p 'test_benchmark.py'
-      - name: Compare every workload against the fastest measured Rust engine
-        run: python3 scripts/benchmark.py
-      - name: Publish comparison table
-        if: always()
+          mkdir -p tmp/3e4691b-profile
+          sudo apt-get update > tmp/3e4691b-profile/apt-update.log 2>&1
+          sudo apt-get install -y linux-tools-generic > tmp/3e4691b-profile/apt-install.log 2>&1
+      - name: Build exact diagnostic binary
         run: |
-          if [ -f out/benchmarks/summary.md ]; then
-            cat out/benchmarks/summary.md >> "$GITHUB_STEP_SUMMARY"
-          fi
-      - name: Retain raw benchmark evidence
+          zig fmt --check benchmarks/wiskdb.zig
+          zig build bench -Doptimize=fast
+      - name: Sample checked read and scan phases
+        run: python3 scripts/profile_3e4691b.py
+      - name: Retain exact binary and raw evidence
         if: always()
-        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
         with:
-          name: kv-performance-${{ github.sha }}
+          name: linux-3e4691b-profile-${{ github.run_id }}
           path: |
-            out/benchmarks/environment.json
-            out/benchmarks/processes.jsonl
-            out/benchmarks/measurements.jsonl
-            out/benchmarks/summary.json
-            out/benchmarks/summary.md
-            benchmarks/rust/Cargo.lock
+            tmp/3e4691b-profile/
+            zig-out/bin/wiskdb-bench
           retention-days: 14
           if-no-files-found: warn
