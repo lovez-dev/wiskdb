@@ -524,6 +524,7 @@ pub const TableReader = struct {
         cached: ?block_cache.Handle = null,
         use_cache: bool = false,
         lookup_cache: bool = false,
+        admission_remaining: ?*usize = null,
         iter: bi.BlockIter,
         done: bool = true,
         index_valid: bool = false,
@@ -544,6 +545,15 @@ pub const TableReader = struct {
         pub fn initCacheLookup(t: *TableReader) TableIter {
             var result = init(t);
             result.lookup_cache = true;
+            return result;
+        }
+
+        /// Admit a bounded prefix of misses while continuing to reuse all hot blocks.
+        /// All iterators in one synchronous scan share remaining; its stable owner
+        /// must outlive every iterator and must not be used concurrently.
+        pub fn initCachePrefix(t: *TableReader, remaining: *usize) TableIter {
+            var result = initCacheLookup(t);
+            result.admission_remaining = remaining;
             return result;
         }
 
@@ -689,7 +699,12 @@ pub const TableReader = struct {
                     );
                     _ = self.table.data_block_reads.fetchAdd(1, .monotonic);
                     if (cache) |c| {
-                        if (self.use_cache and c.canStore(cache_key, self.block.alloc.len)) {
+                        const cost = self.block.alloc.len;
+                        const admit = self.use_cache or if (self.admission_remaining) |remaining|
+                            cost <= remaining.*
+                        else
+                            false;
+                        if (admit and c.canStore(cache_key, cost)) {
                             const owned = self.block;
                             self.block = .{ .data = &.{}, .alloc = &.{} };
                             self.cached = try c.insertOwned(cache_key, .{
@@ -697,6 +712,11 @@ pub const TableReader = struct {
                                 .allocation = owned.alloc,
                                 .allocator = self.table.allocator,
                             });
+                            if (self.admission_remaining) |remaining| {
+                                // Charge the candidate even if a concurrent insertion won.
+                                // Released handles never replenish this cumulative budget.
+                                remaining.* -= cost;
+                            }
                         }
                     }
                 }
@@ -1162,6 +1182,153 @@ fn openIndexWithFailures(allocator: std.mem.Allocator, dir: disk.Dir) !void {
     var table = try TableReader.open(allocator, Io{ .backend = std.testing.io }, dir, "index.sst");
     defer table.deinit();
     try std.testing.expect(table.point_index.len > 16);
+}
+
+test "table reader: cache prefix budget is shared across sources and never replenished" {
+    const allocator = std.testing.allocator;
+    const io = Io{ .backend = std.testing.io };
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    try writeTestTable(allocator, io, tmp.dir, "prefix.sst", 1500);
+    var cache = block_cache.BlockCache.init(allocator, io, 1024 * 1024);
+    defer cache.deinit();
+    var first = try TableReader.openWithCache(allocator, io, tmp.dir, "prefix.sst", &cache, 91);
+    defer first.deinit();
+    var second = try TableReader.openWithCache(allocator, io, tmp.dir, "prefix.sst", &cache, 92);
+    defer second.deinit();
+
+    var remaining: usize = 8 * 1024;
+    var left = TableReader.TableIter.initCachePrefix(&first, &remaining);
+    defer left.deinit();
+    var right = TableReader.TableIter.initCachePrefix(&second, &remaining);
+    defer right.deinit();
+    try left.seekToFirst();
+    const first_cost = 8 * 1024 - remaining;
+    try std.testing.expect(first_cost > 0);
+    try right.seekToFirst();
+    try std.testing.expectEqual(2 * first_cost, 8 * 1024 - remaining);
+
+    var rows: usize = 0;
+    while (left.valid() and right.valid()) {
+        try std.testing.expectEqualSlices(u8, left.key(), right.key());
+        try std.testing.expectEqualSlices(u8, left.value(), right.value());
+        const before = remaining;
+        try left.next();
+        try right.next();
+        try std.testing.expect(remaining <= before);
+        try std.testing.expectEqual(8 * 1024 - remaining, cache.stats().bytes);
+        rows += 1;
+    }
+    try std.testing.expectEqual(@as(usize, 1500), rows);
+    try std.testing.expect(!left.valid() and !right.valid());
+    try std.testing.expect(remaining < first_cost);
+    const exhausted = remaining;
+    const retained = cache.stats().bytes;
+    try std.testing.expect(retained <= 8 * 1024);
+
+    // Hot blocks are still looked up after the shared admission allowance runs out.
+    const reads = first.data_block_reads.load(.monotonic);
+    try left.seekToFirst();
+    try std.testing.expectEqual(reads, first.data_block_reads.load(.monotonic));
+    try std.testing.expectEqual(exhausted, remaining);
+    // Cold tail blocks remain readable in both directions without new admission.
+    try left.seekToLast();
+    try left.seekToLast();
+    try std.testing.expectEqual(reads + 2, first.data_block_reads.load(.monotonic));
+    try std.testing.expectEqual(retained, cache.stats().bytes);
+    try std.testing.expectEqual(exhausted, remaining);
+    cache.invalidateFile(91);
+    cache.invalidateFile(92);
+    try left.seekToFirst();
+    try std.testing.expectEqual(exhausted, remaining);
+}
+
+fn walkPrefixWithFailures(allocator: std.mem.Allocator, dir: disk.Dir) !void {
+    const io = Io{ .backend = std.testing.io };
+    var cache = block_cache.BlockCache.init(allocator, io, 1024 * 1024);
+    defer cache.deinit();
+    var table = try TableReader.openWithCache(
+        std.testing.allocator,
+        io,
+        dir,
+        "prefix-fail.sst",
+        &cache,
+        93,
+    );
+    defer table.deinit();
+    var remaining: usize = 8 * 1024;
+    var it = TableReader.TableIter.initCachePrefix(&table, &remaining);
+    defer it.deinit();
+    try it.seekToFirst();
+    var rows: usize = 0;
+    while (it.valid()) : (try it.next()) rows += 1;
+    try std.testing.expectEqual(@as(usize, 50), rows);
+    const spent = 8 * 1024 - remaining;
+    const reads = table.data_block_reads.load(.monotonic);
+    try it.seekToLast();
+    while (it.valid()) : (try it.prev()) rows -= 1;
+    try std.testing.expectEqual(@as(usize, 0), rows);
+    try std.testing.expectEqual(reads, table.data_block_reads.load(.monotonic));
+    try std.testing.expectEqual(spent, 8 * 1024 - remaining);
+}
+
+test "table reader: cache prefix bypasses oversized blocks and zero cache budgets" {
+    const allocator = std.testing.allocator;
+    const io = Io{ .backend = std.testing.io };
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const image = try buildFixtureImage(allocator, 1000, .{ .block_size = 16 * 1024 });
+    defer allocator.free(image);
+    const file = try tmp.dir.createFile(io.backend, "prefix-large.sst", .{ .truncate = true });
+    defer file.close(io.backend);
+    try disk.pwriteAll(file, io, image, 0);
+
+    for ([_]usize{ 0, 1024 * 1024 }) |capacity| {
+        var cache = block_cache.BlockCache.init(allocator, io, capacity);
+        defer cache.deinit();
+        var table = try TableReader.openWithCache(
+            allocator,
+            io,
+            tmp.dir,
+            "prefix-large.sst",
+            &cache,
+            94,
+        );
+        defer table.deinit();
+        var remaining: usize = 8 * 1024;
+        var it = TableReader.TableIter.initCachePrefix(&table, &remaining);
+        defer it.deinit();
+        try it.seekToFirst();
+        try std.testing.expect(it.valid());
+        try std.testing.expect(it.block.alloc.len > remaining);
+        try std.testing.expectEqual(@as(usize, 8 * 1024), remaining);
+        try std.testing.expectEqual(@as(usize, 0), cache.stats().bytes);
+        const reads = table.data_block_reads.load(.monotonic);
+        try it.seekToFirst();
+        try std.testing.expectEqual(reads + 1, table.data_block_reads.load(.monotonic));
+        var count: usize = 0;
+        while (it.valid()) : (try it.next()) count += 1;
+        try std.testing.expectEqual(@as(usize, 1000), count);
+        try std.testing.expect(remaining <= 8 * 1024);
+        if (capacity == 0) try std.testing.expectEqual(@as(usize, 8 * 1024), remaining);
+    }
+}
+
+test "table reader: cache prefix releases transferred blocks on insertion allocation failures" {
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    try writeTestTable(
+        std.testing.allocator,
+        .{ .backend = std.testing.io },
+        tmp.dir,
+        "prefix-fail.sst",
+        50,
+    );
+    try std.testing.checkAllAllocationFailures(
+        std.testing.allocator,
+        walkPrefixWithFailures,
+        .{tmp.dir},
+    );
 }
 
 test "table reader: decoded index frees every failed open allocation" {

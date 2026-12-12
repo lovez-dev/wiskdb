@@ -178,6 +178,9 @@ fn scanCaptured(view: *View, db: *Db, options: ScanOptions) ![]ScanItem {
     for (version.by_level.values()) |files| {
         capacity += files.items.len;
     }
+    // A single stable stack budget bounds miss admission across every SST source.
+    // It outlives the source cleanup and is never replenished by block release.
+    var admission_remaining: usize = 8 * 1024;
     const sources = try db.internal_allocator.alloc(Source, capacity);
     defer db.internal_allocator.free(sources);
     var count: usize = 0;
@@ -231,7 +234,7 @@ fn scanCaptured(view: *View, db: *Db, options: ScanOptions) ![]ScanItem {
                 .sst = if (options.limit != 0)
                     tr.TableReader.TableIter.initCached(&holder.data)
                 else
-                    tr.TableReader.TableIter.initCacheLookup(&holder.data),
+                    tr.TableReader.TableIter.initCachePrefix(&holder.data, &admission_remaining),
                 .holder = holder,
             };
             count += 1;
@@ -518,6 +521,44 @@ test "scan options: reverse limit visits only final SST blocks" {
     try std.testing.expectEqualStrings("key2999", items[0].key);
     const read = holder.data.bytes_read.load(.monotonic) - before;
     try std.testing.expect(read < file.file_size / 2);
+}
+
+test "scan options: unlimited bounded ranges admit cold blocks for repeated scans" {
+    var tmp = std.testing.tmpDir(.{ .iterate = true });
+    defer tmp.cleanup();
+    var db = try Db.open(
+        std.testing.allocator,
+        Io{ .backend = std.testing.io },
+        tmp.dir,
+        .{ .durability = .async, .automatic_gc = false },
+    );
+    defer db.deinit();
+    for (0..200) |i| {
+        var key: [16]u8 = undefined;
+        try db.put(try std.fmt.bufPrint(&key, "key{d:0>4}", .{i}), "value");
+    }
+    try db.flush();
+    const before = db.readStats();
+    const cold = try db.scan("key0000", "key0010");
+    defer db.freeScan(cold);
+    const warmed = db.readStats();
+    try std.testing.expect(warmed.data_block_reads > before.data_block_reads);
+    try std.testing.expectEqual(@as(usize, 10), cold.len);
+    for ([_]bool{ false, true }) |reverse| {
+        const repeated = try db.scanWithOptions(.{
+            .start = "key0000",
+            .end = "key0010",
+            .reverse = reverse,
+        });
+        defer db.freeScan(repeated);
+        try std.testing.expectEqual(cold.len, repeated.len);
+        for (repeated, 0..) |item, i| {
+            const expected = cold[if (reverse) cold.len - 1 - i else i];
+            try std.testing.expectEqualStrings(expected.key, item.key);
+            try std.testing.expectEqualStrings(expected.value, item.value);
+        }
+        try std.testing.expectEqual(warmed.data_block_reads, db.readStats().data_block_reads);
+    }
 }
 
 test "scan options: limited pages and unlimited scans reuse cached blocks" {
