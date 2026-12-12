@@ -1321,23 +1321,26 @@ test "reader adaptive pages: both geometries validate identity corruption crossi
         cache.invalidateFile(802);
         // A prefetch failure outside the requested record remains speculative.
         try writer.file.setLength(io.backend, good.offset + entry.entryTotal(3, 5));
-        try std.testing.expectEqualStrings("value", try holder.data.readValueTo(
+        try std.testing.expectEqualStrings("value", try holder.data.readScanValueTo(
             good.offset,
             "key",
             5,
             .{ .buffer = &out },
             &cache,
             8192,
+            &cursor,
         ));
+        try std.testing.expect(cursor.page == null);
         cache.invalidateFile(802);
         try writer.file.setLength(io.backend, good.offset + entry.header_len + 3);
-        try std.testing.expectError(error.VLogCorrupted, holder.data.readValueTo(
+        try std.testing.expectError(error.VLogCorrupted, holder.data.readScanValueTo(
             good.offset,
             "key",
             5,
             .{ .buffer = &out },
             &cache,
             8192,
+            &cursor,
         ));
     }
 }
