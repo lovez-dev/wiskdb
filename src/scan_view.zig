@@ -70,37 +70,38 @@ pub const ScanOptions = struct {
 const Source = struct {
     mem: ?MemTable.Iterator = null,
     sst: ?tr.TableReader.TableIter = null,
-    key: []const u8 = &.{},
+    /// Borrows the current iterator key only until move/reposition/deinit.
+    /// Sources remain at stable addresses after positioning SST iterators.
+    head: ?ik.View = null,
     value: []const u8 = &.{},
     holder: ?*tr.RcTable = null,
 
-    fn refresh(self: *Source) void {
-        if (!self.valid()) {
-            self.key = &.{};
-            self.value = &.{};
-            return;
-        }
+    fn refresh(self: *Source) !void {
+        self.head = null;
+        self.value = &.{};
         if (self.mem) |*it| {
-            self.key = it.key();
-            self.value = it.value();
+            if (it.valid()) {
+                self.head = try ik.decode(it.key());
+                self.value = it.value();
+            }
         }
         if (self.sst) |*it| {
-            self.key = it.key();
-            self.value = it.value();
+            if (it.valid()) {
+                self.head = try ik.decode(it.key());
+                self.value = it.value();
+            }
         }
     }
 
     fn valid(self: *const Source) bool {
-        if (self.mem) |it| {
-            return it.valid();
-        }
-        if (self.sst) |it| {
-            return it.valid();
-        }
-        return false;
+        return self.head != null;
     }
 
     fn move(self: *Source, reverse: bool) !void {
+        // SST advancement can overwrite either key buffer or free a block.
+        // Clear borrowed state first, including when advancement returns error.
+        self.head = null;
+        self.value = &.{};
         if (self.mem) |*it| {
             if (reverse) {
                 it.prev();
@@ -115,10 +116,12 @@ const Source = struct {
                 try it.next();
             }
         }
-        self.refresh();
+        try self.refresh();
     }
 
     fn deinit(self: *Source) void {
+        self.head = null;
+        self.value = &.{};
         if (self.sst) |*it| {
             it.deinit();
         }
@@ -127,6 +130,19 @@ const Source = struct {
         }
     }
 };
+
+// Equivalent to comparing the encoded suffix: complemented sequence sorts
+// descending, then kind sorts ascending. User bytes use the same comparator.
+fn compareHeads(a: ik.View, b: ik.View) std.math.Order {
+    const order = @import("util/byte_order.zig").compare(a.user, b.user);
+    if (order != .eq) {
+        return order;
+    }
+    if (a.seq != b.seq) {
+        return if (a.seq > b.seq) .lt else .gt;
+    }
+    return std.math.order(@backingInt(a.kind), @backingInt(b.kind));
+}
 
 pub fn scan(db: *Db, start: ?[]const u8, end: ?[]const u8) ![]ScanItem {
     return scanWithOptions(db, .{ .start = start, .end = end });
@@ -202,7 +218,7 @@ fn scanCaptured(view: *View, db: *Db, options: ScanOptions) ![]ScanItem {
         }
         if (it.valid()) {
             sources[count] = .{ .mem = it };
-            sources[count].refresh();
+            try sources[count].refresh();
             count += 1;
         }
     }
@@ -255,7 +271,7 @@ fn scanCaptured(view: *View, db: *Db, options: ScanOptions) ![]ScanItem {
             } else {
                 try it.seekToFirst();
             }
-            source.refresh();
+            try source.refresh();
         }
     }
 
@@ -279,15 +295,19 @@ fn scanCaptured(view: *View, db: *Db, options: ScanOptions) ![]ScanItem {
             if (!source.valid()) {
                 continue;
             }
-            if (selected == null or (if (options.reverse) ik.compare(
-                sources[selected.?].key,
-                source.key,
-            ) == .lt else ik.compare(source.key, sources[selected.?].key) == .lt)) {
+            const order = if (selected) |previous|
+                compareHeads(source.head.?, sources[previous].head.?)
+            else
+                std.math.Order.lt;
+            if (selected == null or order == (if (options.reverse)
+                std.math.Order.gt
+            else
+                std.math.Order.lt)) {
                 selected = i;
             }
         }
         const first = selected orelse break;
-        const decoded = try ik.decode(sources[first].key);
+        const decoded = sources[first].head.?;
         if (options.start) |start| {
             if (std.mem.order(u8, decoded.user, start) == .lt) {
                 break;
@@ -314,7 +334,7 @@ fn scanCaptured(view: *View, db: *Db, options: ScanOptions) ![]ScanItem {
 
         for (sources[0..count]) |*source| {
             while (source.valid()) {
-                const item = try ik.decode(source.key);
+                const item = source.head.?;
                 if (!std.mem.eql(u8, item.user, user)) {
                     break;
                 }
@@ -370,6 +390,161 @@ pub fn freeItems(db: *Db, items: []ScanItem) void {
         db.allocator.free(item.value);
     }
     db.allocator.free(items);
+}
+
+test "scan heads: decoded ordering matches encoded versions and tombstones" {
+    const users = [_][]const u8{ "", "a", "aa", "b", "\x00", "\xff" };
+    const sequences = [_]u64{ 0, 1, 255, 256, std.math.maxInt(u64) };
+    for (users) |a_user| {
+        for (users) |b_user| {
+            for (sequences) |a_seq| {
+                for (sequences) |b_seq| {
+                    for ([_]ik.Kind{ .put, .delete }) |a_kind| {
+                        for ([_]ik.Kind{ .put, .delete }) |b_kind| {
+                            var a_bytes: [16]u8 = undefined;
+                            var b_bytes: [16]u8 = undefined;
+                            const a_len = try ik.encode(a_user, a_seq, a_kind, &a_bytes);
+                            const b_len = try ik.encode(b_user, b_seq, b_kind, &b_bytes);
+                            try std.testing.expectEqual(
+                                ik.compare(a_bytes[0..a_len], b_bytes[0..b_len]),
+                                compareHeads(
+                                    try ik.decode(a_bytes[0..a_len]),
+                                    try ik.decode(b_bytes[0..b_len]),
+                                ),
+                            );
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
+test "scan heads: refresh rejects malformed keys and clears empty or exhausted sources" {
+    var source: Source = .{};
+    try source.refresh();
+    try std.testing.expect(!source.valid());
+
+    // The synthetic table iterator exposes arbitrary current bytes without
+    // bypassing the Source refresh boundary under test. It owns no block.
+    source.sst = .{
+        .table = undefined,
+        .iter = @import("sstable/block_reader.zig").BlockIter.init(std.testing.allocator),
+    };
+    source.sst.?.done = false;
+    for (0..ik.suffix_len) |len| {
+        var bytes: [ik.suffix_len]u8 = @splat(0);
+        source.sst.?.iter.key = bytes[0..len];
+        try std.testing.expectError(error.InvalidInternalKey, source.refresh());
+        try std.testing.expect(!source.valid());
+    }
+    var bytes: [ik.suffix_len]u8 = @splat(0);
+    bytes[ik.suffix_len - 1] = 2;
+    source.sst.?.iter.key = &bytes;
+    try std.testing.expectError(error.InvalidInternalKey, source.refresh());
+    bytes[ik.suffix_len - 1] = @backingInt(ik.Kind.put);
+    try source.refresh();
+    try std.testing.expect(source.valid());
+    source.sst.?.done = true;
+    try source.move(false);
+    try std.testing.expect(!source.valid());
+    try std.testing.expectEqual(@as(usize, 0), source.value.len);
+    source.sst.?.iter.deinit();
+}
+
+test "scan heads: reused prefix buffers refresh before forward and reverse consumption" {
+    const builder = @import("sstable/block_builder.zig");
+    const reader = @import("sstable/block_reader.zig");
+    var block = try builder.BlockBuilder.init(std.testing.allocator);
+    defer block.deinit();
+    for (0..12) |i| {
+        var user: [32]u8 = undefined;
+        const key = try std.fmt.bufPrint(&user, "shared-prefix-{d:0>2}", .{i});
+        var encoded: [64]u8 = undefined;
+        const len = try ik.encode(key, 100 - i, .put, &encoded);
+        try block.add(encoded[0..len], key);
+    }
+    try block.finish();
+    var source: Source = .{
+        .sst = .{
+            .table = undefined,
+            .iter = reader.BlockIter.init(std.testing.allocator),
+        },
+    };
+    defer source.sst.?.iter.deinit();
+    source.sst.?.iter.resetTo(try reader.BlockReader.init(block.data.items));
+
+    for ([_]bool{ false, true }) |reverse| {
+        const positioned = if (reverse)
+            try source.sst.?.iter.last()
+        else
+            try source.sst.?.iter.first();
+        try std.testing.expect(positioned);
+        source.sst.?.done = false;
+        try source.refresh();
+        for (0..12) |at| {
+            const index = if (reverse) 11 - at else at;
+            var expected: [32]u8 = undefined;
+            const user = try std.fmt.bufPrint(&expected, "shared-prefix-{d:0>2}", .{index});
+            try std.testing.expectEqualStrings(user, source.head.?.user);
+            try std.testing.expectEqual(@as(u64, 100 - index), source.head.?.seq);
+            try std.testing.expectEqualStrings(user, source.value);
+            if (at != 11) {
+                try source.move(reverse);
+            }
+        }
+        // Exhaustion is modeled without asking the synthetic TableReader to
+        // fetch an absent next block; real SST exhaustion is covered below.
+        source.sst.?.done = true;
+        try source.refresh();
+        try std.testing.expect(!source.valid());
+    }
+}
+
+test "scan heads: equal-sequence deletion wins across sources at a captured snapshot" {
+    var tmp = std.testing.tmpDir(.{ .iterate = true });
+    defer tmp.cleanup();
+    var db = try Db.open(std.testing.allocator, Io{ .backend = std.testing.io }, tmp.dir, .{
+        .durability = .async,
+        .automatic_gc = false,
+    });
+    defer db.deinit();
+    try db.put("a", "old-a");
+    try db.put("b", "old-b");
+    try db.put("c", "old-c");
+    try db.flush();
+    try db.put("a", "new-a");
+    try db.delete("b");
+    try db.put("d", "new-d");
+    db.worker.waitIdle();
+    var view = try View.capture(&db);
+    defer view.deinit(&db);
+
+    // Separate pinned MemTables model overlapping SST/memory versions,
+    // including same-sequence kind ties that the public writer cannot emit.
+    const tombstones = try MemTable.create(std.testing.allocator, 123);
+    defer tombstones.release();
+    try tombstones.data.delete(view.pin.snapshot, "a");
+    try tombstones.data.delete(view.pin.snapshot, "d");
+    try tombstones.data.put(view.pin.snapshot + 1, "c", "future");
+    const empty = try MemTable.create(std.testing.allocator, 456);
+    defer empty.release();
+    const original = view.tables;
+    const tables = try db.internal_allocator.alloc(*MemTable.Holder, original.len + 2);
+    defer db.internal_allocator.free(tables);
+    @memcpy(tables[0..original.len], original);
+    tables[original.len] = tombstones;
+    tables[original.len + 1] = empty;
+    view.tables = tables;
+    defer view.tables = original;
+
+    for ([_]bool{ false, true }) |reverse| {
+        const rows = try scanCaptured(&view, &db, .{ .reverse = reverse });
+        defer db.freeScan(rows);
+        try std.testing.expectEqual(@as(usize, 1), rows.len);
+        try std.testing.expectEqualStrings("c", rows[0].key);
+        try std.testing.expectEqualStrings("old-c", rows[0].value);
+    }
 }
 
 test "scan: sorted bounded results merge SST and memory with VLog values" {

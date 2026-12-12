@@ -1,0 +1,73 @@
+name: Scan head decode validation
+
+on:
+  push:
+    branches: [perf/scan-head-decode]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: scan-head-decode-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  verify:
+    name: ${{ matrix.runner }} (${{ matrix.optimize }})
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 30
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - {runner: ubuntu-24.04, optimize: debug}
+          - {runner: ubuntu-24.04, optimize: safe}
+          - {runner: windows-2025, optimize: debug}
+          - {runner: windows-2025, optimize: safe}
+          - {runner: ubuntu-24.04-arm, optimize: debug}
+          - {runner: macos-15, optimize: debug}
+    defaults:
+      run:
+        shell: bash
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+      - uses: mlugg/setup-zig@d1434d08867e3ee9daa34448df10607b98908d29 # v2
+        with:
+          version: 0.17.1
+      - name: Record exact source identity
+        run: |
+          mkdir -p out/scan-head-decode
+          git rev-parse HEAD > out/scan-head-decode/commit.txt
+          git status --porcelain > out/scan-head-decode/worktree.txt
+          sha256sum src/scan_view.zig > out/scan-head-decode/source-before.sha256
+          zig version > out/scan-head-decode/zig-version.txt
+      - name: Full tests, formatting, and examples
+        run: |
+          set -o pipefail
+          zig build fmt test examples -j2 -Doptimize=${{ matrix.optimize }} --summary all 2>&1 | tee out/scan-head-decode/full.log
+      - name: Benchmark validation self-tests
+        if: matrix.optimize == 'safe'
+        run: |
+          set -o pipefail
+          zig build test-bench -j2 -Doptimize=safe --summary all 2>&1 | tee out/scan-head-decode/test-bench.log
+      - name: Build Fast benchmark without timing
+        if: matrix.optimize == 'safe'
+        run: |
+          set -o pipefail
+          zig build bench -j2 -Doptimize=fast --summary all 2>&1 | tee out/scan-head-decode/bench-fast.log
+      - name: Verify source remained unchanged
+        if: always()
+        run: |
+          sha256sum src/scan_view.zig > out/scan-head-decode/source-after.sha256
+          diff -u out/scan-head-decode/source-before.sha256 out/scan-head-decode/source-after.sha256
+          git diff --exit-code
+          git diff --check
+      - name: Retain validation evidence
+        if: always()
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        with:
+          name: scan-head-decode-${{ matrix.runner }}-${{ matrix.optimize }}-${{ github.sha }}
+          path: out/scan-head-decode/
+          retention-days: 14
+          if-no-files-found: error
