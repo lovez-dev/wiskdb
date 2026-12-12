@@ -313,7 +313,7 @@ fn writeUnqueued(db: *Db, ops: []const Op, prepared_checksums: ?[]const u32) !vo
         }
     }
 
-    // Group only external puts that fit without rotating the VLog.
+    // Group eligible external puts in bounded writes, including across VLog rotation.
     var records: [256]vw.Writer.Record = undefined;
     var grouped = true;
     if (grouped) {
@@ -342,10 +342,7 @@ fn writeUnqueued(db: *Db, ops: []const Op, prepared_checksums: ?[]const u32) !vo
             }
         }
 
-        // Preflight the entire batch to avoid partial grouping across rotation.
         const writer = &db.vlog.writer;
-        grouped = grouped and writer.size <= writer.threshold and
-            total <= writer.threshold - writer.size;
         if (grouped) {
             var start: usize = 0;
             while (start < ops.len) {
@@ -364,12 +361,22 @@ fn writeUnqueued(db: *Db, ops: []const Op, prepared_checksums: ?[]const u32) !vo
                     };
                     bytes += size;
                 }
-                const accepted = try writer.appendGroup(
+                if (!try writer.appendGroup(
                     db.io,
                     records[0 .. end - start],
                     ptrs[start..end],
-                );
-                std.debug.assert(accepted);
+                )) {
+                    // The bounded group fits an empty legal VLog. Rotate through
+                    // the shared allocator so old bytes are synced and ids remain
+                    // consumed even if the first write to the new file fails.
+                    if (writer.size == 0) return error.VLogGroupTooLarge;
+                    try file_ids.sealVlogLocked(db);
+                    if (!try writer.appendGroup(
+                        db.io,
+                        records[0 .. end - start],
+                        ptrs[start..end],
+                    )) return error.VLogGroupTooLarge;
+                }
                 start = end;
             }
         }

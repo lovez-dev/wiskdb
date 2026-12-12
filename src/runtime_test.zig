@@ -97,6 +97,144 @@ fn disarmManifestFault(db: *Db, fault: *ManifestFault) void {
     ManifestFault.disarm(fault);
 }
 
+test "grouped rotation: bounded groups preserve pointers and recover across files" {
+    const allocator = std.testing.allocator;
+    const io = Io{ .backend = std.testing.io };
+    const format = @import("vlog/format.zig");
+    const file_ids = @import("file_ids.zig");
+    const internal_value = @import("util/internal_value.zig");
+    const threshold = @import("vlog/manager.zig").min_file_size;
+    const options = @import("db.zig").Options{
+        .durability = .async,
+        .automatic_gc = false,
+        .vlog_file_size = threshold,
+    };
+    var tmp = std.testing.tmpDir(.{ .iterate = true });
+    defer tmp.cleanup();
+    var db = try Db.open(allocator, io, tmp.dir, options);
+    defer db.deinit();
+
+    const value: [4096]u8 = @splat('g');
+    const record_bytes = format.entryTotal(8, value.len);
+    const group_count = 65536 / record_bytes;
+    const group_bytes = group_count * record_bytes;
+    const seed = try allocator.alloc(u8, @intCast(threshold - group_bytes - 128));
+    defer allocator.free(seed);
+    @memset(seed, 's');
+    try db.put("seed", seed);
+    db.worker.waitIdle();
+    const old_id = db.vlog.writer.file_id;
+    const old_size = db.vlog.writer.size;
+    // Reserve a different file type's id before rotation to exercise shared ids.
+    const reserved_id = blk: {
+        db.write_mutex.lockUncancelable(io);
+        defer db.write_mutex.unlock(io);
+        break :blk file_ids.reserveLocked(&db);
+    };
+    var keys: [64][8]u8 = undefined;
+    var ops: [64]@import("db.zig").Op = undefined;
+    for (&ops, 0..) |*op, i| {
+        std.mem.writeInt(u64, &keys[i], i, .big);
+        op.* = .{ .put = .{ .key = &keys[i], .value = &value } };
+    }
+    try db.writeBatch(&ops);
+    const new_id = db.vlog.writer.file_id;
+    try std.testing.expectEqual(reserved_id + 1, new_id);
+    try std.testing.expectEqual(new_id + 1, db.vlog.next_id);
+    try std.testing.expectEqual(new_id + 1, db.vs.next_file_number);
+    try std.testing.expect(db.vlog.replayableProtected(io, old_id, db.wal_id));
+    try std.testing.expect(db.vlog.replayableProtected(io, new_id, db.wal_id));
+    for (ops, 0..) |op, i| {
+        const header = try internal_value.Header.decode(db.memtables.current.data.get(
+            op.put.key,
+            db.last_seq.load(.acquire),
+        ).?);
+        try std.testing.expect(!header.isInline());
+        try std.testing.expectEqual(if (i < group_count) old_id else new_id, header.file_id);
+        const offset = if (i < group_count)
+            old_size + i * record_bytes
+        else
+            (i - group_count) * record_bytes;
+        try std.testing.expectEqual(@as(u32, @intCast(offset)), header.offset);
+        try expectValue(&db, op.put.key, &value);
+    }
+    try db.close();
+    var reopened = try Db.open(allocator, io, tmp.dir, options);
+    defer reopened.deinit();
+    try expectValue(&reopened, "seed", seed);
+    for (ops) |op| try expectValue(&reopened, op.put.key, &value);
+    try reopened.close();
+}
+
+test "grouped rotation: failed group or old-file sync publishes nothing and reconciles ids" {
+    const allocator = std.testing.allocator;
+    const format = @import("vlog/format.zig");
+    const threshold = @import("vlog/manager.zig").min_file_size;
+    const options = @import("db.zig").Options{
+        .durability = .async,
+        .automatic_gc = false,
+        .vlog_file_size = threshold,
+    };
+    for ([_]bool{ false, true }) |fail_sync| {
+        var faults: disk.TestFaults = .{};
+        const io = Io{ .backend = std.testing.io, .test_faults = &faults };
+        var tmp = std.testing.tmpDir(.{ .iterate = true });
+        defer tmp.cleanup();
+        var db = try Db.open(allocator, io, tmp.dir, options);
+        defer db.deinit();
+        const value: [4096]u8 = @splat('f');
+        const record_bytes = format.entryTotal(8, value.len);
+        const group_bytes = (65536 / record_bytes) * record_bytes;
+        const seed = try allocator.alloc(u8, @intCast(threshold - group_bytes - 128));
+        defer allocator.free(seed);
+        @memset(seed, 's');
+        try db.put("seed", seed);
+        db.worker.waitIdle();
+        const old_id = db.vlog.writer.file_id;
+        const old_size = db.vlog.writer.size;
+        const next_id = db.vs.next_file_number;
+        const wal_end = db.wal.end;
+        const visible = db.last_seq.load(.acquire);
+        const durable = db.durable_seq.load(.acquire);
+        var keys: [64][8]u8 = undefined;
+        var ops: [64]@import("db.zig").Op = undefined;
+        for (&ops, 0..) |*op, i| {
+            std.mem.writeInt(u64, &keys[i], i, .big);
+            op.* = .{ .put = .{ .key = &keys[i], .value = &value } };
+        }
+        if (fail_sync) {
+            faults.sync.arm(db.vlog.writer.file.handle, 0);
+        } else {
+            // The first bounded group succeeds; the group after rotation fails.
+            faults.write.arm(null, 1);
+        }
+        try std.testing.expectError(error.InputOutput, db.writeBatch(&ops));
+        faults.write.disarm();
+        faults.sync.disarm();
+        try std.testing.expectEqual(wal_end, db.wal.end);
+        try std.testing.expectEqual(visible, db.last_seq.load(.acquire));
+        try std.testing.expectEqual(durable, db.durable_seq.load(.acquire));
+        try std.testing.expectEqual(if (fail_sync) old_id else next_id, db.vlog.writer.file_id);
+        try std.testing.expectEqual(
+            @as(u64, if (fail_sync) old_size + group_bytes else 0),
+            db.vlog.writer.size,
+        );
+        try std.testing.expectEqual(db.vlog.writer.file_id + 1, db.vlog.next_id);
+        try std.testing.expectEqual(if (fail_sync) next_id else next_id + 1, db.vs.next_file_number);
+        for (ops) |op| try std.testing.expect((try db.get(op.put.key)) == null);
+        try expectValue(&db, "seed", seed);
+        // No WAL was started, so the empty or partially filled writer is retryable.
+        try db.writeBatch(&ops);
+        for (ops) |op| try expectValue(&db, op.put.key, &value);
+        try db.close();
+        var reopened = try Db.open(allocator, io, tmp.dir, options);
+        defer reopened.deinit();
+        try expectValue(&reopened, "seed", seed);
+        for (ops) |op| try expectValue(&reopened, op.put.key, &value);
+        try reopened.close();
+    }
+}
+
 test "grouped batches: mixed fallback and rotation survive reopen" {
     const alloc = std.testing.allocator;
     const io = Io{ .backend = std.testing.io };
