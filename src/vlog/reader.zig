@@ -307,6 +307,15 @@ pub const Reader = struct {
         value: []const u8,
     };
 
+    fn pageSizeForRead(self: *const Reader, scan: bool) usize {
+        if (scan and self.checked_page_bytes ==
+            @import("../cache/block_cache.zig").vlog_small_page_bytes)
+        {
+            return @import("../cache/block_cache.zig").vlog_scan_page_bytes;
+        }
+        return self.checked_page_bytes;
+    }
+
     /// Private page snapshots and their record bitmap share the cache budget.
     /// Raw API pages still revalidate every request; privately loaded immutable
     /// pages memoize only exact starts after complete CRC and identity checks.
@@ -327,7 +336,9 @@ pub const Reader = struct {
             offset,
             entry.header_len + expected_key.len + value_len + entry.crc_len,
         );
-        const size = self.checked_page_bytes;
+        // Scans amortize page lookup across adjacent records. Point reads keep
+        // the smaller open-time geometry to avoid random-read amplification.
+        const size = self.pageSizeForRead(cursor != null);
         const page_offset = offset & ~@as(u64, size - 1);
         const start: usize = @intCast(offset - page_offset);
         const record_len = entry.header_len + expected_key.len + value_len + entry.crc_len;
@@ -1108,10 +1119,78 @@ test "reader adaptive pages: a scan cursor replaces same-offset pages across geo
             8192,
             &cursor,
         ));
-        try std.testing.expectEqual(source.checked_page_bytes, cursor.page_size);
+        try std.testing.expectEqual(source.pageSizeForRead(true), cursor.page_size);
     }
     cursor.clear();
     cache.invalidateFile(803);
+    try std.testing.expectEqual(@as(usize, 0), cache.stats().bytes);
+}
+
+test "reader scan pages: point geometry remains small while cursor pins a separate wider page" {
+    const a = std.testing.allocator;
+    const io = Io{ .backend = std.testing.io };
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var writer = try @import("writer.zig").Writer.create(tmp.dir, io, 804, 1 << 20);
+    defer writer.close(io);
+    const value: [4096]u8 = @splat(0x51);
+    const first = try writer.append(io, 1, 0, "one", &value, null);
+    const second = try writer.append(io, 2, 0, "two", &value, null);
+    try writer.file.setLength(io.backend, 32768);
+    const holder = try Reader.openWithCacheBudget(a, tmp.dir, io, 804, 8320);
+    defer holder.release();
+    try std.testing.expectEqual(@as(usize, 8192), holder.data.checked_page_bytes);
+    var cache = BlockCache.init(a, io, 33280);
+    defer cache.deinit();
+    var cursor: ScanPageCursor = .{};
+    defer cursor.clear();
+    var out: [4096]u8 = undefined;
+
+    try std.testing.expectEqualSlices(u8, &value, try holder.data.readValueTo(
+        first.offset,
+        "one",
+        value.len,
+        .{ .buffer = &out },
+        &cache,
+        8192,
+    ));
+    try std.testing.expectEqual(@as(usize, 8320), cache.stats().bytes);
+    try std.testing.expectEqualSlices(u8, &value, try holder.data.readScanValueTo(
+        first.offset,
+        "one",
+        value.len,
+        .{ .buffer = &out },
+        &cache,
+        8192,
+        &cursor,
+    ));
+    try std.testing.expectEqual(@as(usize, 16384), cursor.page_size);
+    try std.testing.expectEqual(@as(usize, 24960), cache.stats().bytes);
+    const pinned = cursor.page.?.pin;
+    try std.testing.expectEqualSlices(u8, &value, try holder.data.readScanValueTo(
+        second.offset,
+        "two",
+        value.len,
+        .{ .buffer = &out },
+        &cache,
+        8192,
+        &cursor,
+    ));
+    try std.testing.expect(cursor.page.?.pin == pinned);
+    // A point read cannot accidentally acquire the wider page or its trust bits.
+    try std.testing.expectEqualSlices(u8, &value, try holder.data.readValueTo(
+        first.offset,
+        "one",
+        value.len,
+        .{ .buffer = &out },
+        &cache,
+        8192,
+    ));
+    try std.testing.expectEqual(@as(usize, 8192), holder.data.checked_page_bytes);
+    cache.invalidateFile(804);
+    try std.testing.expectEqual(@as(usize, 16640), cache.stats().bytes);
+    cursor.clear();
+    cache.invalidateFile(804);
     try std.testing.expectEqual(@as(usize, 0), cache.stats().bytes);
 }
 
@@ -1158,7 +1237,7 @@ test "reader adaptive pages: open extent selects below equal and above effective
 test "reader adaptive pages: both geometries validate identity corruption crossing and appended tails" {
     const a = std.testing.allocator;
     const io = Io{ .backend = std.testing.io };
-    for ([_]usize{ 8192, Reader.page_bytes }) |size| {
+    for ([_]usize{ 16384, Reader.page_bytes }) |size| {
         var tmp = std.testing.tmpDir(.{});
         defer tmp.cleanup();
         var writer = try @import("writer.zig").Writer.create(tmp.dir, io, 802, 1 << 20);
@@ -1177,7 +1256,7 @@ test "reader adaptive pages: both geometries validate identity corruption crossi
         @memset(filler, 0x62);
         _ = try writer.append(io, 5, 0, "pad", filler, null);
         try disk.pwriteAll(writer.file, io, &.{0xff}, bad.offset + entry.header_len + 3);
-        const budget: usize = if (size == 8192) 1 else 1 << 20;
+        const budget: usize = if (size == 16384) 1 else 1 << 20;
         const holder = try Reader.openWithCacheBudget(a, tmp.dir, io, 802, budget);
         defer holder.release();
         var cache = BlockCache.init(a, io, 1 << 20);

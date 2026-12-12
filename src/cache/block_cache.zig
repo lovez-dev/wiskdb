@@ -12,6 +12,7 @@ const coding = @import("../util/coding.zig");
 const Target = @import("../util/read_target.zig").Target;
 
 pub const vlog_small_page_bytes = 8192;
+pub const vlog_scan_page_bytes = 16384;
 pub const vlog_page_bytes = 65536;
 const vlog_page_bitmap_bytes = 1024;
 pub const vlog_page_allocation_bytes = vlog_page_bytes + vlog_page_bitmap_bytes;
@@ -24,7 +25,7 @@ pub const Key = struct { file_id: u64, offset: u64 };
 const MapKey = struct {
     file_id: u64,
     offset: u64,
-    domain: enum { raw, verified_vlog, checked_vlog_page, checked_vlog_page_small },
+    domain: enum { raw, verified_vlog, checked_vlog_page, checked_vlog_page_small, checked_vlog_page_scan },
 
     fn raw(key: Key) MapKey {
         return .{ .file_id = key.file_id, .offset = key.offset, .domain = .raw };
@@ -41,6 +42,7 @@ const MapKey = struct {
     fn checkedPageSize(key: Key, size: usize) MapKey {
         var result = checkedPage(key);
         if (size == vlog_small_page_bytes) result.domain = .checked_vlog_page_small;
+        if (size == vlog_scan_page_bytes) result.domain = .checked_vlog_page_scan;
         return result;
     }
 };
@@ -277,7 +279,12 @@ test "block cache checked pages: sizes isolate same offset and charge exact allo
     var small = try cache.loadVlogPageSized(key, file, io, vlog_small_page_bytes);
     defer small.release();
     try std.testing.expect(large.pin != small.pin);
-    try std.testing.expectEqual(@as(usize, 66560 + 8320), cache.stats().bytes);
+    _ = testVlogRecord(3, "key", "third", &bytes);
+    try disk.pwriteAll(file, io, &bytes, 0);
+    var scan = try cache.loadVlogPageSized(key, file, io, vlog_scan_page_bytes);
+    defer scan.release();
+    try std.testing.expect(scan.pin != large.pin and scan.pin != small.pin);
+    try std.testing.expectEqual(@as(usize, 66560 + 8320 + 16640), cache.stats().bytes);
     var out: [5]u8 = undefined;
     for (0..2) |_| {
         try std.testing.expectEqualStrings("first", try large.readValue(
@@ -295,7 +302,14 @@ test "block cache checked pages: sizes isolate same offset and charge exact allo
     }
     try std.testing.expectEqual(@as(usize, 1), large.testValidationChecks());
     try std.testing.expectEqual(@as(usize, 1), small.testValidationChecks());
-    for ([_]usize{ vlog_small_page_bytes, vlog_page_bytes }) |size| {
+    try std.testing.expectEqualStrings("third", try scan.readValue(
+        0,
+        "key",
+        5,
+        .{ .buffer = &out },
+    ));
+    try std.testing.expectEqual(@as(usize, 1), scan.testValidationChecks());
+    for ([_]usize{ vlog_small_page_bytes, vlog_scan_page_bytes, vlog_page_bytes }) |size| {
         var selected = cache.acquireVlogSized(.{ .file_id = 8, .offset = 0 }, key, size).?;
         defer selected.release();
         try std.testing.expectEqual(size, selected.checked_page.pinnedSize());
@@ -474,6 +488,56 @@ test "block cache checked pages: duplicate loads retain winner bitmap and shared
     raw.release();
     try std.testing.expectEqual(@as(usize, 3), cache.stats().bytes);
     try std.testing.expect(cache.acquireVlog(.{ .file_id = 9, .offset = 0 }, key) == null);
+}
+
+test "block cache scan pages: exact budget reuses only an unpinned matching page" {
+    const a = std.testing.allocator;
+    const io = Io{ .backend = std.testing.io };
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const file = try tmp.dir.createFile(io.backend, "scan-pages", .{ .read = true });
+    defer file.close(io.backend);
+    var bytes: [vlog_scan_page_bytes]u8 = @splat(0);
+    _ = testVlogRecord(1, "old", "first", &bytes);
+    try disk.pwriteAll(file, io, &bytes, 0);
+    _ = testVlogRecord(2, "new", "other", &bytes);
+    try disk.pwriteAll(file, io, &bytes, vlog_scan_page_bytes);
+    const cost = vlog_scan_page_bytes + vlog_scan_page_bytes / 64;
+    var cache = BlockCache.init(a, io, cost);
+    defer cache.deinit();
+    const first_key = Key{ .file_id = 12, .offset = vlog_page_namespace };
+    const next_key = Key{ .file_id = 12, .offset = vlog_page_namespace | vlog_scan_page_bytes };
+    var first = try cache.loadVlogPageSized(first_key, file, io, vlog_scan_page_bytes);
+    var out: [5]u8 = undefined;
+    _ = try first.readValue(0, "old", 5, .{ .buffer = &out });
+    const address = @intFromPtr(first.pinnedEntry().allocation.ptr);
+    var while_pinned = try cache.loadVlogPageSized(next_key, file, io, vlog_scan_page_bytes);
+    try std.testing.expect(address != @intFromPtr(while_pinned.pinnedEntry().allocation.ptr));
+    try std.testing.expectEqual(@as(usize, 2 * cost), cache.stats().bytes);
+    while_pinned.release();
+    cache.invalidateFile(12);
+    try std.testing.expectEqual(@as(usize, cost), cache.stats().bytes);
+    first.release();
+
+    var next = try cache.loadVlogPageSized(next_key, file, io, vlog_scan_page_bytes);
+    defer next.release();
+    try std.testing.expectEqual(address, @intFromPtr(next.pinnedEntry().allocation.ptr));
+    try std.testing.expectEqual(@as(usize, cost), cache.stats().bytes);
+    for (next.pinnedEntry().allocation[vlog_scan_page_bytes..]) |byte| {
+        try std.testing.expectEqual(@as(u8, 0), byte);
+    }
+    try std.testing.expectEqualStrings("other", try next.readValue(
+        0,
+        "new",
+        5,
+        .{ .buffer = &out },
+    ));
+    // Identical page offsets in the point domain must not inherit scan bytes.
+    try std.testing.expect(cache.acquireVlogSized(
+        .{ .file_id = 12, .offset = vlog_scan_page_bytes },
+        next_key,
+        vlog_small_page_bytes,
+    ) == null);
 }
 
 test "block cache small checked pages: recycle private allocation and reset all validation bits" {
@@ -1953,7 +2017,9 @@ pub const BlockCache = struct {
         io: Io,
         page_size: usize,
     ) !CheckedVlogPageHandle {
-        if (page_size != vlog_page_bytes and page_size != vlog_small_page_bytes) {
+        if (page_size != vlog_page_bytes and page_size != vlog_small_page_bytes and
+            page_size != vlog_scan_page_bytes)
+        {
             return error.VLogCorrupted;
         }
         const allocation_bytes = page_size + page_size / 64;
