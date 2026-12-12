@@ -153,6 +153,16 @@ pub const CheckedVlogPageHandle = struct {
     pub fn pinnedSize(self: CheckedVlogPageHandle) usize {
         return self.pinnedEntry().data.len;
     }
+    /// Copy untrusted bytes without publishing record validation state. The caller
+    /// must keep this pin alive and validate any assembled record independently.
+    pub fn copyRangeInto(self: CheckedVlogPageHandle, start: usize, output: []u8) !void {
+        const bytes = self.pinnedEntry().data;
+        if (start > bytes.len or output.len > bytes.len - start) {
+            return error.VLogCorrupted;
+        }
+        @memcpy(output, bytes[start..][0..output.len]);
+    }
+
     pub fn readValue(
         self: CheckedVlogPageHandle,
         start: usize,
@@ -1922,6 +1932,20 @@ pub const BlockCache = struct {
             return acquireVlogPageLocked(page_shard, page_key, page_size);
         }
         return null;
+    }
+
+    /// Acquire only a private checked page, without interpreting raw aliases.
+    pub fn acquireCheckedVlogPage(
+        self: *BlockCache,
+        key: Key,
+        page_size: usize,
+    ) ?CheckedVlogPageHandle {
+        const shard = &self.shards[self.shardIndex(key)];
+        var guard = shard.lookup_profile.lock(&shard.mutex, shard.io);
+        defer guard.unlock();
+        const held = shard.acquireDomainLocked(.checkedPageSize(key, page_size), false) orelse
+            return null;
+        return .fromHandle(held);
     }
 
     fn acquireVlogPageLocked(shard: *Shard, key: Key, page_size: usize) ?VlogHandle {

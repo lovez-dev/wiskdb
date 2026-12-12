@@ -331,9 +331,27 @@ pub const Reader = struct {
         const page_offset = offset & ~@as(u64, size - 1);
         const start: usize = @intCast(offset - page_offset);
         const record_len = entry.header_len + expected_key.len + value_len + entry.crc_len;
-        if (record_len > size - start or
-            page_offset + size > self.read_ahead_extent)
-        {
+        if (record_len > size - start) {
+            if (cursor) |scan_page| {
+                if (size == @import("../cache/block_cache.zig").vlog_small_page_bytes and
+                    record_len <= 8192 and page_offset + 2 * size <= self.read_ahead_extent and
+                    scan_page.matches(cache, self.file_id, page_offset, size))
+                {
+                    return self.readScanCrossingPage(
+                        offset,
+                        expected_key,
+                        value_len,
+                        target,
+                        cache,
+                        scan_page,
+                        sequential,
+                    );
+                }
+                scan_page.clear();
+            }
+            return .ineligible;
+        }
+        if (page_offset + size > self.read_ahead_extent) {
             if (cursor) |scan_page| scan_page.clear();
             return .ineligible;
         }
@@ -430,6 +448,55 @@ pub const Reader = struct {
         // Loading is speculative, but corruption of the requested record must
         // propagate. A failed result allocation leaves its validation bit valid.
         return .{ .value = try held.readValue(start, expected_key, value_len, target) };
+    }
+
+    /// Assemble only a crossing scan record whose first private page is already
+    /// pinned. Copy before releasing it, then acquire the neighbor: even under
+    /// eviction pressure this operation owns at most one page pin. Cross-page
+    /// CRC validation never publishes a bit in either single-page bitmap.
+    fn readScanCrossingPage(
+        self: *Reader,
+        offset: u64,
+        expected_key: []const u8,
+        value_len: usize,
+        target: Target,
+        cache: *BlockCache,
+        cursor: *ScanPageCursor,
+        sequential: bool,
+    ) !PageResult {
+        const size = self.checked_page_bytes;
+        const page_offset = cursor.page_offset;
+        const start: usize = @intCast(offset - page_offset);
+        const prefix_len = size - start;
+        const record_len = entry.header_len + expected_key.len + value_len + entry.crc_len;
+        const next_offset = page_offset + size;
+        const key = @import("../cache/block_cache.zig").Key{
+            .file_id = self.file_id,
+            .offset = page_namespace | next_offset,
+        };
+        if (!cache.canStore(key, size + size / 64)) {
+            cursor.clear();
+            return .ineligible;
+        }
+
+        var scratch: [8192]u8 = undefined;
+        try cursor.page.?.copyRangeInto(start, scratch[0..prefix_len]);
+        cursor.clear();
+        var next = cache.acquireCheckedVlogPage(key, size);
+        if (next == null) {
+            if (self.page_disabled.load(.monotonic) and !sequential) return .ineligible;
+            // Match ordinary page admission: injected failures apply to the
+            // requested record, speculative neighbor failures use exact fallback.
+            if (comptime @import("builtin").is_test) {
+                try disk.preadAll(self.file, self.io, &.{}, offset);
+            }
+            next = cache.loadVlogPageSized(key, self.file, self.io, size) catch
+                return .ineligible;
+        }
+        cursor.retain(cache, self.file_id, next_offset, next.?);
+        try cursor.page.?.copyRangeInto(0, scratch[prefix_len..record_len]);
+        const value = try self.validatedValue(scratch[0..record_len], expected_key, value_len);
+        return .{ .value = try target.copy(value) };
     }
 
     fn copyCachedValue(
@@ -3450,4 +3517,167 @@ test "reader scan cursor: requested read faults on a new page clear the old pin"
     cursor.clear();
     cache.invalidateFile(224);
     try std.testing.expectEqual(@as(usize, 0), cache.stats().bytes);
+}
+
+// Place complete frames directly so each framing component can straddle a page.
+fn crossPageTestFrame(bytes: []u8, offset: usize, key: []const u8, value: []const u8) void {
+    const record = bytes[offset..][0 .. entry.header_len + key.len + value.len + entry.crc_len];
+    entry.encodeHeader(record[0..entry.header_len], 1, 0, @intCast(key.len), @intCast(value.len));
+    @memcpy(record[entry.header_len..][0..key.len], key);
+    @memcpy(record[entry.header_len + key.len ..][0..value.len], value);
+    std.mem.writeInt(u32, record[record.len - 4 ..][0..4], entry.entryCrc(key, value), .little);
+}
+
+test "reader scan crossing: header key value and footer use one retained neighbor" {
+    const a = std.testing.allocator;
+    const io = Io{ .backend = std.testing.io };
+    const size = 8192;
+    const key: [40]u8 = @splat('k');
+    const value: [72]u8 = @splat('v');
+    // Footer crossing requires an empty key and a four-byte-aligned frame length.
+    const starts = [_]usize{ size - 8, size - 48, size - 96, size - 48 };
+    for (starts, 0..) |start, which| {
+        var tmp = std.testing.tmpDir(.{});
+        defer tmp.cleanup();
+        const file = try tmp.dir.createFile(io.backend, "000081.vlog", .{ .read = true });
+        defer file.close(io.backend);
+        var bytes: [3 * size]u8 = @splat(0);
+        const record_key: []const u8 = if (which == 3) "" else &key;
+        const record_value: []const u8 = if (which == 3) "123456789" else &value;
+        crossPageTestFrame(&bytes, start, record_key, record_value);
+        crossPageTestFrame(&bytes, size + 256, "next", "neighbor");
+        try disk.pwriteAll(file, io, &bytes, 0);
+        const holder = try Reader.open(a, tmp.dir, io, 81);
+        defer holder.release();
+        holder.data.checked_page_bytes = size;
+        holder.data.read_ahead_extent = bytes.len;
+        // One-page capacity proves that the first pin is released before the
+        // second allocation can evict/recycle it.
+        var cache = BlockCache.init(a, io, size + size / 64);
+        defer cache.deinit();
+        var cursor: ScanPageCursor = .{};
+        defer cursor.clear();
+        const page = try cache.loadVlogPageSized(.{
+            .file_id = 81,
+            .offset = Reader.page_namespace,
+        }, file, io, size);
+        cursor.retain(&cache, 81, 0, page);
+        var output: [value.len]u8 = undefined;
+        const got = try holder.data.readScanValueTo(
+            start, record_key, record_value.len, .{ .buffer = &output }, &cache, 8192, &cursor,
+        );
+        try std.testing.expectEqualSlices(u8, record_value, got);
+        try std.testing.expectEqual(@as(u64, size), cursor.page_offset);
+        try std.testing.expectEqual(@as(usize, 0), cursor.page.?.testValidationChecks());
+        try std.testing.expectEqual(@as(usize, size + size / 64), cache.stats().bytes);
+        try std.testing.expectEqualStrings("neighbor", try holder.data.readScanValueTo(
+            size + 256, "next", 8, .{ .buffer = &output }, &cache, 8192, &cursor,
+        ));
+        try std.testing.expectEqual(@as(usize, 1), cursor.page.?.testValidationChecks());
+        // Backward and foreign-cache requests use the original exact fallback.
+        cursor.clear();
+        const point = try holder.data.readValueTo(
+            start, record_key, record_value.len, .{ .buffer = &output }, &cache, 8192,
+        );
+        try std.testing.expectEqualSlices(u8, record_value, point);
+    }
+}
+
+test "reader scan crossing: corruption identity and output failure clear the cursor" {
+    const a = std.testing.allocator;
+    const io = Io{ .backend = std.testing.io };
+    const size = 8192;
+    const start = size - 16;
+    for (0..5) |damage| {
+        var tmp = std.testing.tmpDir(.{});
+        defer tmp.cleanup();
+        const file = try tmp.dir.createFile(io.backend, "000082.vlog", .{ .read = true });
+        defer file.close(io.backend);
+        var bytes: [2 * size]u8 = @splat(0);
+        crossPageTestFrame(&bytes, start, "key", "value");
+        if (damage == 0) bytes[start + 32] ^= 1;
+        if (damage == 1) bytes[start + entry.header_len + 3] ^= 1;
+        try disk.pwriteAll(file, io, &bytes, 0);
+        const holder = try Reader.open(a, tmp.dir, io, 82);
+        defer holder.release();
+        holder.data.checked_page_bytes = size;
+        holder.data.read_ahead_extent = bytes.len;
+        var cache = BlockCache.init(a, io, 3 * (size + size / 64));
+        defer cache.deinit();
+        var cursor: ScanPageCursor = .{};
+        defer cursor.clear();
+        cursor.retain(&cache, 82, 0, try cache.loadVlogPageSized(.{
+            .file_id = 82,
+            .offset = Reader.page_namespace,
+        }, file, io, size));
+        var failing = std.testing.FailingAllocator.init(a, .{ .fail_index = 0 });
+        const expected_error = if (damage == 4) error.OutOfMemory else error.VLogCorrupted;
+        try std.testing.expectError(expected_error, holder.data.readScanValueTo(
+            start,
+            if (damage == 2) "bad" else "key",
+            if (damage == 3) 4 else 5,
+            .{ .allocator = failing.allocator() },
+            &cache,
+            8192,
+            &cursor,
+        ));
+        try std.testing.expectEqual(damage == 4, failing.has_induced_failure);
+        try std.testing.expect(cursor.page == null);
+        cache.invalidateFile(82);
+        try std.testing.expectEqual(@as(usize, 0), cache.stats().bytes);
+    }
+}
+
+test "reader scan crossing: neighbor OOM short read and requested faults retain exact fallback" {
+    const a = std.testing.allocator;
+    const size = 8192;
+    const start = size - 16;
+    for (0..5) |scenario| {
+        var tmp = std.testing.tmpDir(.{});
+        defer tmp.cleanup();
+        var faults: disk.Faults = .{};
+        const io = Io{ .backend = std.testing.io, .faults = &faults };
+        const file = try tmp.dir.createFile(io.backend, "000083.vlog", .{ .read = true });
+        defer file.close(io.backend);
+        var bytes: [2 * size]u8 = @splat(0);
+        crossPageTestFrame(&bytes, start, "key", "value");
+        try disk.pwriteAll(file, io, &bytes, 0);
+        const holder = try Reader.open(a, tmp.dir, io, 83);
+        defer holder.release();
+        holder.data.checked_page_bytes = size;
+        holder.data.read_ahead_extent = bytes.len;
+        var failing = std.testing.FailingAllocator.init(a, .{});
+        var cache = BlockCache.init(failing.allocator(), io, 3 * (size + size / 64));
+        defer cache.deinit();
+        var cursor: ScanPageCursor = .{};
+        defer cursor.clear();
+        cursor.retain(&cache, 83, 0, try cache.loadVlogPageSized(.{
+            .file_id = 83,
+            .offset = Reader.page_namespace,
+        }, file, io, size));
+        if (scenario == 0) failing.fail_index = failing.alloc_index;
+        if (scenario == 1) try file.setLength(io.backend, start + entry.header_len + 3 + 5 + 4);
+        if (scenario == 2) faults.read.arm(holder.data.file.handle, 0);
+        if (scenario == 3) holder.data.read_ahead_extent = size;
+        if (scenario == 4) {
+            cache.invalidateFile(83);
+            holder.data.page_disabled.store(true, .monotonic);
+        }
+        var output: [5]u8 = @splat(0xa5);
+        if (scenario == 2) {
+            try std.testing.expectError(error.InputOutput, holder.data.readScanValueTo(
+                start, "key", 5, .{ .buffer = &output }, &cache, 8192, &cursor,
+            ));
+            try std.testing.expectEqualSlices(u8, &@as([5]u8, @splat(0xa5)), &output);
+        } else {
+            try std.testing.expectEqualStrings("value", try holder.data.readScanValueTo(
+                start, "key", 5, .{ .buffer = &output }, &cache, 8192, &cursor,
+            ));
+        }
+        try std.testing.expect(cursor.page == null);
+        if (scenario == 0) try std.testing.expect(failing.has_induced_failure);
+        cursor.clear();
+        cache.invalidateFile(83);
+        try std.testing.expectEqual(@as(usize, 0), cache.stats().bytes);
+    }
 }
