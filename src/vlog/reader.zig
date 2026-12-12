@@ -3564,20 +3564,37 @@ test "reader scan crossing: header key value and footer use one retained neighbo
         cursor.retain(&cache, 81, 0, page);
         var output: [value.len]u8 = undefined;
         const got = try holder.data.readScanValueTo(
-            start, record_key, record_value.len, .{ .buffer = &output }, &cache, 8192, &cursor,
+            start,
+            record_key,
+            record_value.len,
+            .{ .buffer = &output },
+            &cache,
+            8192,
+            &cursor,
         );
         try std.testing.expectEqualSlices(u8, record_value, got);
         try std.testing.expectEqual(@as(u64, size), cursor.page_offset);
         try std.testing.expectEqual(@as(usize, 0), cursor.page.?.testValidationChecks());
         try std.testing.expectEqual(@as(usize, size + size / 64), cache.stats().bytes);
         try std.testing.expectEqualStrings("neighbor", try holder.data.readScanValueTo(
-            size + 256, "next", 8, .{ .buffer = &output }, &cache, 8192, &cursor,
+            size + 256,
+            "next",
+            8,
+            .{ .buffer = &output },
+            &cache,
+            8192,
+            &cursor,
         ));
         try std.testing.expectEqual(@as(usize, 1), cursor.page.?.testValidationChecks());
         // Backward and foreign-cache requests use the original exact fallback.
         cursor.clear();
         const point = try holder.data.readValueTo(
-            start, record_key, record_value.len, .{ .buffer = &output }, &cache, 8192,
+            start,
+            record_key,
+            record_value.len,
+            .{ .buffer = &output },
+            &cache,
+            8192,
         );
         try std.testing.expectEqualSlices(u8, record_value, point);
     }
@@ -3666,12 +3683,24 @@ test "reader scan crossing: neighbor OOM short read and requested faults retain 
         var output: [5]u8 = @splat(0xa5);
         if (scenario == 2) {
             try std.testing.expectError(error.InputOutput, holder.data.readScanValueTo(
-                start, "key", 5, .{ .buffer = &output }, &cache, 8192, &cursor,
+                start,
+                "key",
+                5,
+                .{ .buffer = &output },
+                &cache,
+                8192,
+                &cursor,
             ));
             try std.testing.expectEqualSlices(u8, &@as([5]u8, @splat(0xa5)), &output);
         } else {
             try std.testing.expectEqualStrings("value", try holder.data.readScanValueTo(
-                start, "key", 5, .{ .buffer = &output }, &cache, 8192, &cursor,
+                start,
+                "key",
+                5,
+                .{ .buffer = &output },
+                &cache,
+                8192,
+                &cursor,
             ));
         }
         try std.testing.expect(cursor.page == null);
@@ -3732,7 +3761,13 @@ test "reader scan crossing: concurrent invalidation and cache switching preserve
         }, file, io, size));
         const selected = if (i % 2 == 0) &first else &second;
         try std.testing.expectEqualStrings("value", try holder.data.readScanValueTo(
-            start, "key", 5, .{ .buffer = &output }, selected, 8192, &cursor,
+            start,
+            "key",
+            5,
+            .{ .buffer = &output },
+            selected,
+            8192,
+            &cursor,
         ));
         if (selected == &first) {
             try std.testing.expect(cursor.cache == &first);
