@@ -2882,3 +2882,362 @@ test "reader checked pages: speculative short reads fall back to the complete re
         try std.testing.expectEqual(@as(usize, 0), cache.stats().bytes);
     }
 }
+
+test "reader scan cursor: switching cache instances releases the old page pin" {
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const a = std.testing.allocator;
+    const io = Io{ .backend = std.testing.io };
+    var writer = try @import("writer.zig").Writer.create(tmp.dir, io, 220, 1 << 20);
+    defer writer.close(io);
+    const first = try writer.append(io, 1, 0, "key", "value", null);
+    const filler: [4096]u8 = @splat(0x41);
+    for (0..17) |i| _ = try writer.append(io, i + 2, 0, "pad", &filler, null);
+    const holder = try Reader.open(a, tmp.dir, io, 220);
+    defer holder.release();
+    const page_cost = @import("../cache/block_cache.zig").vlog_page_allocation_bytes;
+    var first_cache = BlockCache.init(a, io, page_cost);
+    defer first_cache.deinit();
+    var second_cache = BlockCache.init(a, io, page_cost);
+    defer second_cache.deinit();
+    second_cache.enableProfiling(true);
+    var cursor: ScanPageCursor = .{};
+    defer cursor.clear();
+    var output: [5]u8 = undefined;
+
+    try std.testing.expectEqualStrings("value", try holder.data.readScanValueTo(
+        first.offset,
+        "key",
+        output.len,
+        .{ .buffer = &output },
+        &first_cache,
+        8192,
+        &cursor,
+    ));
+    try std.testing.expect(cursor.page != null);
+    try std.testing.expect(cursor.cache == &first_cache);
+    try std.testing.expectEqual(@as(usize, 0), second_cache.stats().bytes);
+
+    try std.testing.expectEqualStrings("value", try holder.data.readScanValueTo(
+        first.offset,
+        "key",
+        output.len,
+        .{ .buffer = &output },
+        &second_cache,
+        8192,
+        &cursor,
+    ));
+    try std.testing.expect(cursor.page != null);
+    try std.testing.expect(cursor.cache == &second_cache);
+    try std.testing.expectEqual(@as(u64, 1), second_cache.profiles().lookup.acquisitions);
+    first_cache.invalidateFile(220);
+    try std.testing.expectEqual(@as(usize, 0), first_cache.stats().bytes);
+    second_cache.invalidateFile(220);
+    try std.testing.expectEqual(@as(usize, page_cost), second_cache.stats().bytes);
+
+    cursor.clear();
+    second_cache.invalidateFile(220);
+    try std.testing.expectEqual(@as(usize, 0), second_cache.stats().bytes);
+}
+
+test "reader scan cursor: boundary crossing releases the page and validates exact reads" {
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const a = std.testing.allocator;
+    var faults: disk.TestFaults = .{};
+    const io = Io{ .backend = std.testing.io, .test_faults = &faults };
+    var writer = try @import("writer.zig").Writer.create(tmp.dir, io, 221, 1 << 20);
+    defer writer.close(io);
+    const first = try writer.append(io, 1, 0, "key", "value", null);
+    const crossing_offset = Reader.page_bytes - 24;
+    const filler: [Reader.page_bytes]u8 = @splat(0x52);
+    const padding_len: usize = @intCast(
+        crossing_offset - writer.size - entry.header_len - 3 - entry.crc_len,
+    );
+    _ = try writer.append(io, 2, 0, "pad", filler[0..padding_len], null);
+    const crossing = try writer.append(io, 3, 0, "two", "other", null);
+    try std.testing.expectEqual(@as(u32, crossing_offset), crossing.offset);
+    try std.testing.expect(crossing.offset + entry.header_len + 3 + 5 +
+        entry.crc_len > Reader.page_bytes);
+    for (0..17) |i| _ = try writer.append(io, i + 4, 0, "pad", filler[0..4096], null);
+    const holder = try Reader.open(a, tmp.dir, io, 221);
+    defer holder.release();
+    var cache = BlockCache.init(a, io, 1 << 20);
+    defer cache.deinit();
+    var cursor: ScanPageCursor = .{};
+    defer cursor.clear();
+    var output: [5]u8 = undefined;
+
+    _ = try holder.data.readScanValueTo(
+        first.offset,
+        "key",
+        output.len,
+        .{ .buffer = &output },
+        &cache,
+        8192,
+        &cursor,
+    );
+    try std.testing.expect(cursor.page != null);
+    faults.read.arm(holder.data.file.handle, std.math.maxInt(usize));
+    defer faults.read.disarm();
+    try std.testing.expectEqualStrings("other", try holder.data.readScanValueTo(
+        crossing.offset,
+        "two",
+        output.len,
+        .{ .buffer = &output },
+        &cache,
+        8192,
+        &cursor,
+    ));
+    try std.testing.expect(cursor.page == null);
+    try std.testing.expectEqual(@as(usize, 1), faults.read.callCount());
+    cache.invalidateFile(221);
+    try std.testing.expectEqual(@as(usize, 0), cache.stats().bytes);
+
+    var failing = std.testing.FailingAllocator.init(a, .{ .fail_index = 0 });
+    try std.testing.expectError(error.VLogCorrupted, holder.data.readScanValueTo(
+        crossing.offset,
+        "bad",
+        output.len,
+        .{ .allocator = failing.allocator() },
+        &cache,
+        8192,
+        &cursor,
+    ));
+    try std.testing.expect(!failing.has_induced_failure);
+    try std.testing.expect(cursor.page == null);
+    cache.invalidateFile(221);
+
+    try disk.pwriteAll(writer.file, io, &.{0xff}, crossing.offset + entry.header_len + 3);
+    try std.testing.expectError(error.VLogCorrupted, holder.data.readScanValueTo(
+        crossing.offset,
+        "two",
+        output.len,
+        .{ .allocator = failing.allocator() },
+        &cache,
+        8192,
+        &cursor,
+    ));
+    try std.testing.expect(!failing.has_induced_failure);
+    try std.testing.expect(cursor.page == null);
+    cache.invalidateFile(221);
+    try std.testing.expectEqual(@as(usize, 0), cache.stats().bytes);
+}
+
+test "reader scan cursor: concurrent cache churn preserves private pages until cursor release" {
+    const Context = struct {
+        reader: *Reader,
+        cache: *BlockCache,
+        io: Io,
+        first_offset: u64,
+        second_offset: u64,
+        corrupt_offset: u64,
+        ready: Io.Event = .{},
+        churn_started: Io.Event = .{},
+        release_cursor: Io.Event = .{},
+        failure: ?anyerror = null,
+
+        fn run(self: *@This()) void {
+            defer self.ready.set(self.io);
+            self.exercise() catch |err| {
+                self.failure = err;
+            };
+        }
+
+        fn exercise(self: *@This()) !void {
+            var cursor: ScanPageCursor = .{};
+            defer cursor.clear();
+            var output: [6]u8 = undefined;
+            try std.testing.expectEqualStrings("value", try self.reader.readScanValueTo(
+                self.first_offset,
+                "key",
+                5,
+                .{ .buffer = &output },
+                self.cache,
+                8192,
+                &cursor,
+            ));
+            try std.testing.expect(cursor.page != null);
+            self.ready.set(self.io);
+            self.churn_started.waitUncancelable(self.io);
+
+            for (0..128) |_| {
+                try std.testing.expectEqualStrings("other", try self.reader.readScanValueTo(
+                    self.second_offset,
+                    "two",
+                    5,
+                    .{ .buffer = &output },
+                    self.cache,
+                    8192,
+                    &cursor,
+                ));
+                try std.testing.expect(cursor.page != null);
+            }
+            self.release_cursor.waitUncancelable(self.io);
+
+            try std.testing.expectError(error.VLogCorrupted, self.reader.readScanValueTo(
+                self.second_offset,
+                "bad",
+                5,
+                .{ .buffer = &output },
+                self.cache,
+                8192,
+                &cursor,
+            ));
+            try std.testing.expect(cursor.page == null);
+
+            _ = try self.reader.readScanValueTo(
+                self.first_offset,
+                "key",
+                5,
+                .{ .buffer = &output },
+                self.cache,
+                8192,
+                &cursor,
+            );
+            try std.testing.expectError(error.VLogCorrupted, self.reader.readScanValueTo(
+                self.corrupt_offset,
+                "bad",
+                6,
+                .{ .buffer = &output },
+                self.cache,
+                8192,
+                &cursor,
+            ));
+            try std.testing.expect(cursor.page == null);
+        }
+    };
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const a = std.testing.allocator;
+    const io = Io{ .backend = std.testing.io };
+    var writer = try @import("writer.zig").Writer.create(tmp.dir, io, 222, 1 << 20);
+    defer writer.close(io);
+    const first = try writer.append(io, 1, 0, "key", "value", null);
+    const second = try writer.append(io, 2, 0, "two", "other", null);
+    const bad = try writer.append(io, 3, 0, "bad", "broken", null);
+    const filler: [4096]u8 = @splat(0x63);
+    for (0..17) |i| _ = try writer.append(io, i + 4, 0, "pad", &filler, null);
+    try disk.pwriteAll(writer.file, io, &.{0xff}, bad.offset + entry.header_len + 3);
+    const holder = try Reader.open(a, tmp.dir, io, 222);
+    defer holder.release();
+    const page_cost = @import("../cache/block_cache.zig").vlog_page_allocation_bytes;
+    var cache = BlockCache.init(a, io, page_cost + 128);
+    defer cache.deinit();
+    var context: Context = .{
+        .reader = &holder.data,
+        .cache = &cache,
+        .io = io,
+        .first_offset = first.offset,
+        .second_offset = second.offset,
+        .corrupt_offset = bad.offset,
+    };
+    {
+        const thread = try std.Thread.spawn(.{}, Context.run, .{&context});
+        defer {
+            context.churn_started.set(io);
+            context.release_cursor.set(io);
+            thread.join();
+        }
+        const deadline = try Io.Timestamp.fromNow(
+            io,
+            .{ .raw = .{ .nanoseconds = std.time.ns_per_min } },
+        );
+        try context.ready.waitTimeout(io, .{ .deadline = deadline });
+        cache.invalidateFile(222);
+        try std.testing.expectEqual(@as(usize, page_cost), cache.stats().bytes);
+        context.churn_started.set(io);
+
+        const pressure: [64]u8 = @splat(0x74);
+        for (0..128) |i| {
+            var inserted = try cache.insertCopy(.{ .file_id = 223, .offset = i }, &pressure);
+            inserted.release();
+        }
+    }
+    if (context.failure) |err| return err;
+    try std.testing.expect(cache.stats().evictions > 0);
+    cache.invalidateFile(222);
+    cache.invalidateFile(223);
+    try std.testing.expectEqual(@as(usize, 0), cache.stats().bytes);
+}
+
+test "reader scan cursor: requested read faults on a new page clear the old pin" {
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const a = std.testing.allocator;
+    var faults: disk.TestFaults = .{};
+    const io = Io{ .backend = std.testing.io, .test_faults = &faults };
+    var writer = try @import("writer.zig").Writer.create(tmp.dir, io, 224, 1 << 20);
+    defer writer.close(io);
+    const first = try writer.append(io, 1, 0, "key", "value", null);
+    const filler: [4096]u8 = @splat(0x85);
+    var next_page: ?u64 = null;
+    for (0..34) |i| {
+        const pointer = try writer.append(io, i + 2, 0, "pad", &filler, null);
+        if (next_page == null and pointer.offset >= Reader.page_bytes) {
+            next_page = pointer.offset;
+        }
+    }
+    const holder = try Reader.open(a, tmp.dir, io, 224);
+    defer holder.release();
+    var cache = BlockCache.init(a, io, 1 << 20);
+    defer cache.deinit();
+    var cursor: ScanPageCursor = .{};
+    defer cursor.clear();
+    var output: [filler.len]u8 = undefined;
+
+    try std.testing.expectEqualStrings("value", try holder.data.readScanValueTo(
+        first.offset,
+        "key",
+        5,
+        .{ .buffer = &output },
+        &cache,
+        8192,
+        &cursor,
+    ));
+    try std.testing.expect(cursor.page != null);
+    faults.read.arm(holder.data.file.handle, 0);
+    defer faults.read.disarm();
+    try std.testing.expectEqualStrings("value", try holder.data.readScanValueTo(
+        first.offset,
+        "key",
+        5,
+        .{ .buffer = &output },
+        &cache,
+        8192,
+        &cursor,
+    ));
+    try std.testing.expectEqual(@as(usize, 0), faults.read.callCount());
+    var failing = std.testing.FailingAllocator.init(a, .{ .fail_index = 0 });
+    try std.testing.expectError(error.InputOutput, holder.data.readScanValueTo(
+        next_page.?,
+        "pad",
+        filler.len,
+        .{ .allocator = failing.allocator() },
+        &cache,
+        8192,
+        &cursor,
+    ));
+    try std.testing.expectEqual(@as(usize, 1), faults.read.callCount());
+    try std.testing.expect(!failing.has_induced_failure);
+    try std.testing.expect(cursor.page == null);
+    try std.testing.expect(cursor.cache == null);
+    cache.invalidateFile(224);
+    try std.testing.expectEqual(@as(usize, 0), cache.stats().bytes);
+
+    faults.read.disarm();
+    try std.testing.expectEqualSlices(u8, &filler, try holder.data.readScanValueTo(
+        next_page.?,
+        "pad",
+        filler.len,
+        .{ .buffer = &output },
+        &cache,
+        8192,
+        &cursor,
+    ));
+    try std.testing.expect(cursor.page != null);
+    try std.testing.expectEqual(@as(u64, Reader.page_bytes), cursor.page_offset);
+    cursor.clear();
+    cache.invalidateFile(224);
+    try std.testing.expectEqual(@as(usize, 0), cache.stats().bytes);
+}
