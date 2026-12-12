@@ -1,6 +1,7 @@
 //! Append-only WAL file: frame append, fsync, and rollback-to-offset.
 
 const std = @import("std");
+const builtin = @import("builtin");
 
 const disk = @import("../io/io.zig");
 const Io = @import("../io/io.zig").Io;
@@ -49,18 +50,22 @@ pub const Wal = struct {
             return error.FileTooBig;
         var hdr: [frame_header_len]u8 = undefined;
         encodeHeader(&hdr, frame_type, @intCast(payload.len), crc.crc32(payload));
-        // Small frames trade a bounded copy for one fewer file call.
-        // Keep large payloads streaming so stack usage stays bounded.
+        // POSIX backends gather borrowed slices in one call. Windows writes one
+        // slice at a time, so keep its bounded contiguous copy and call count.
         var record: [8192]u8 = undefined;
         if (payload.len <= record.len - frame_header_len) {
-            @memcpy(record[0..frame_header_len], &hdr);
-            @memcpy(record[frame_header_len..][0..payload.len], payload);
-            try disk.pwriteAll(
-                self.file,
-                io,
-                record[0 .. frame_header_len + payload.len],
-                self.end,
-            );
+            if (builtin.os.tag == .windows) {
+                @memcpy(record[0..frame_header_len], &hdr);
+                @memcpy(record[frame_header_len..][0..payload.len], payload);
+                try disk.pwriteAll(
+                    self.file,
+                    io,
+                    record[0 .. frame_header_len + payload.len],
+                    self.end,
+                );
+            } else {
+                try disk.pwritevAll(self.file, io, &.{ &hdr, payload }, self.end);
+            }
         } else {
             try disk.pwriteAll(self.file, io, &hdr, self.end);
             try disk.pwriteAll(self.file, io, payload, self.end + frame_header_len);
@@ -153,6 +158,24 @@ pub const Wal = struct {
             return self.appendSynced(io, synced_seq);
         }
 
+        if (builtin.os.tag != .windows) {
+            var header: [frame_header_len]u8 = undefined;
+            var marker_header: [frame_header_len]u8 = undefined;
+            var sequence: [8]u8 = undefined;
+            encodeHeader(&header, .full, @intCast(payload.len), crc.crc32(payload));
+            coding.putU64(&sequence, synced_seq);
+            encodeHeader(&marker_header, .synced, 8, crc.crc32(&sequence));
+            try disk.pwritevAll(
+                self.file,
+                io,
+                &.{ &header, payload, &marker_header, &sequence },
+                self.end,
+            );
+            self.end = next_end;
+            return;
+        }
+
+        // Preserve a single backend write on Windows, which cannot gather slices.
         encodeHeader(record[0..frame_header_len], .full, @intCast(payload.len), crc.crc32(payload));
         @memcpy(record[frame_header_len..][0..payload.len], payload);
         const marker = frame_header_len + payload.len;
@@ -525,6 +548,9 @@ const VectorWriteProbe = struct {
     calls: usize = 0,
     max_bytes: usize = std.math.maxInt(usize),
     fail_at: ?usize = null,
+    cancel_at: ?usize = null,
+    borrowed_payload: ?[]const u8 = null,
+    saw_borrowed_payload: bool = false,
     zero_at: ?usize = null,
     fail_from_offset: ?u64 = null,
 
@@ -540,6 +566,14 @@ const VectorWriteProbe = struct {
         const call = self.calls;
         self.calls += 1;
         std.debug.assert(header.len == 0 and splat == 1 and buffers.len <= 8);
+        if (self.cancel_at == call) return error.Canceled;
+        if (self.borrowed_payload) |expected| {
+            for (buffers) |bytes| {
+                if (bytes.ptr == expected.ptr and bytes.len == expected.len) {
+                    self.saw_borrowed_payload = true;
+                }
+            }
+        }
         if (self.fail_at == call) return error.InputOutput;
         if (self.fail_from_offset) |limit| {
             if (offset >= limit) return error.InputOutput;
@@ -575,6 +609,171 @@ const VectorWriteProbe = struct {
         };
     }
 };
+
+test "writer: small append paths preserve exact bytes and borrow POSIX payloads" {
+    const io = Io{ .backend = std.testing.io };
+    const combined_limit = 8192 - 2 * frame_header_len - 8;
+    const plain_limit = 8192 - frame_header_len;
+    for ([_]usize{ 1, 4096, combined_limit, combined_limit + 1, plain_limit, plain_limit + 1 }) |len| {
+        for ([_]bool{ false, true }) |synced| {
+            var tmp = std.testing.tmpDir(.{});
+            defer tmp.cleanup();
+            var wal = try Wal.create(tmp.dir, io, "small.wal");
+            defer wal.close(io);
+            const payload = try std.testing.allocator.alloc(u8, len);
+            defer std.testing.allocator.free(payload);
+            for (payload, 0..) |*byte, index| byte.* = @truncate(index *% 31);
+            const encoded_len = frame_header_len + len +
+                @as(usize, if (synced) frame_header_len + 8 else 0);
+            // Resize uses its original userdata; only writes use the probe.
+            if (synced) wal.reserveThrough(io, encoded_len);
+            var probe = VectorWriteProbe{ .borrowed_payload = payload };
+            var vtable: std.Io.VTable = undefined;
+            const probe_io = probe.io(&vtable, null);
+            if (synced) {
+                try wal.appendWithSynced(probe_io, payload, 0x1020304050607080);
+            } else {
+                try wal.append(probe_io, .full, payload);
+            }
+            try std.testing.expectEqual(encoded_len, wal.end);
+            const small = len <= if (synced) combined_limit else plain_limit;
+            if (small) {
+                try std.testing.expectEqual(@as(usize, 1), probe.calls);
+                try std.testing.expectEqual(builtin.os.tag != .windows, probe.saw_borrowed_payload);
+            }
+            const expected = try std.testing.allocator.alloc(u8, encoded_len);
+            defer std.testing.allocator.free(expected);
+            encodeHeader(expected[0..frame_header_len], .full, @intCast(len), crc.crc32(payload));
+            @memcpy(expected[frame_header_len..][0..len], payload);
+            if (synced) {
+                const marker = frame_header_len + len;
+                const sequence = expected[marker + frame_header_len ..][0..8];
+                coding.putU64(sequence, 0x1020304050607080);
+                encodeHeader(expected[marker..][0..frame_header_len], .synced, 8, crc.crc32(sequence));
+            }
+            const actual = try std.testing.allocator.alloc(u8, encoded_len);
+            defer std.testing.allocator.free(actual);
+            try disk.preadAll(wal.file, io, actual, 0);
+            try std.testing.expectEqualSlices(u8, expected, actual);
+            const replay_buffer = try std.testing.allocator.alloc(u8, len);
+            defer std.testing.allocator.free(replay_buffer);
+            var replay = @import("reader.zig").Replay.init(wal.file, replay_buffer);
+            try std.testing.expectEqualSlices(u8, payload, (try replay.next(io)).?.batch);
+            if (synced) {
+                try std.testing.expectEqual(@as(u64, 0x1020304050607080), (try replay.next(io)).?.synced);
+            }
+            try std.testing.expect((try replay.next(io)) == null);
+            try std.testing.expectEqual(wal.end, replay.truncate_at);
+        }
+    }
+}
+
+test "writer: small append partial errors and cancellation retain rollback boundary" {
+    const io = Io{ .backend = std.testing.io };
+    for ([_]bool{ false, true }) |synced| {
+        for ([_]bool{ false, true }) |cancel| {
+            var tmp = std.testing.tmpDir(.{});
+            defer tmp.cleanup();
+            var wal = try Wal.create(tmp.dir, io, "small-failure.wal");
+            defer wal.close(io);
+            try wal.appendWithSynced(io, "before", 1);
+            const before = wal.end;
+            // Fail in a header, payload, watermark header, or watermark sequence.
+            const failed_payload = "payload";
+            const full_end = frame_header_len + failed_payload.len;
+            const cuts = [_]usize{ 1, frame_header_len + 1, full_end + 1, full_end + frame_header_len + 1 };
+            for (cuts) |cut| {
+                if (!synced and cut >= full_end) continue;
+                var probe = VectorWriteProbe{
+                    .max_bytes = cut,
+                    .fail_at = if (cancel) null else 1,
+                    .cancel_at = if (cancel) 1 else null,
+                };
+                var vtable: std.Io.VTable = undefined;
+                const probe_io = probe.io(&vtable, null);
+                const result = if (synced)
+                    wal.appendWithSynced(probe_io, failed_payload, 2)
+                else
+                    wal.append(probe_io, .full, failed_payload);
+                if (cancel) {
+                    try std.testing.expectError(error.Canceled, result);
+                } else {
+                    try std.testing.expectError(error.InputOutput, result);
+                }
+                try std.testing.expectEqual(before, wal.end);
+                var replay_buffer: [64]u8 = undefined;
+                var replay = @import("reader.zig").Replay.init(wal.file, &replay_buffer);
+                try std.testing.expectEqualStrings("before", (try replay.next(io)).?.batch);
+                try std.testing.expectEqual(@as(u64, 1), (try replay.next(io)).?.synced);
+                if (synced and cut >= full_end) {
+                    try std.testing.expectEqualStrings(failed_payload, (try replay.next(io)).?.batch);
+                }
+                try std.testing.expect((try replay.next(io)) == null);
+                try std.testing.expectEqual(@as(u64, 1), replay.synced_seq);
+                const recovered_end = before + @as(u64, if (synced and cut >= full_end) full_end else 0);
+                try std.testing.expectEqual(recovered_end, replay.truncate_at);
+                try wal.truncateTo(io, before);
+                // The combined path may reserve length through the unmodified backend.
+                if (synced) wal.reserveThrough(io, before + 8192);
+            }
+            try wal.appendWithSynced(io, "after", 3);
+            var replay_buffer: [64]u8 = undefined;
+            var replay = @import("reader.zig").Replay.init(wal.file, &replay_buffer);
+            try std.testing.expectEqualStrings("before", (try replay.next(io)).?.batch);
+            try std.testing.expectEqual(@as(u64, 1), (try replay.next(io)).?.synced);
+            try std.testing.expectEqualStrings("after", (try replay.next(io)).?.batch);
+            try std.testing.expectEqual(@as(u64, 3), (try replay.next(io)).?.synced);
+            try std.testing.expect((try replay.next(io)) == null);
+        }
+    }
+}
+
+test "writer: small append short writes succeed and overflow precedes backend calls" {
+    const io = Io{ .backend = std.testing.io };
+    for ([_]bool{ false, true }) |synced| {
+        var tmp = std.testing.tmpDir(.{});
+        defer tmp.cleanup();
+        var wal = try Wal.create(tmp.dir, io, "small-short.wal");
+        defer wal.close(io);
+        const payload: [4096]u8 = @splat(0x5a);
+        // Avoid invoking unrelated backend callbacks with probe userdata.
+        if (synced) wal.reserveThrough(io, 8192);
+        var probe = VectorWriteProbe{ .max_bytes = 19 };
+        var vtable: std.Io.VTable = undefined;
+        const probe_io = probe.io(&vtable, null);
+        if (synced) {
+            try wal.appendWithSynced(probe_io, &payload, 9);
+        } else {
+            try wal.append(probe_io, .full, &payload);
+        }
+        var replay_buffer: [4096]u8 = undefined;
+        var replay = @import("reader.zig").Replay.init(wal.file, &replay_buffer);
+        try std.testing.expectEqualSlices(u8, &payload, (try replay.next(io)).?.batch);
+        if (synced) try std.testing.expectEqual(@as(u64, 9), (try replay.next(io)).?.synced);
+        try std.testing.expect((try replay.next(io)) == null);
+        try std.testing.expectEqual(wal.end, replay.truncate_at);
+
+        const before = wal.end;
+        const calls = probe.calls;
+        wal.end = std.math.maxInt(u64) - payload.len;
+        try std.testing.expectError(error.FileTooBig, wal.append(probe_io, .full, &payload));
+        try std.testing.expectError(error.FileTooBig, wal.appendWithSynced(probe_io, &payload, 10));
+        try std.testing.expectEqual(calls, probe.calls);
+        wal.end = before;
+
+        // The vector helper rejects zero progress. Windows keeps its original
+        // writePositionalAll path, whose short-write behavior is tested above.
+        if (builtin.os.tag != .windows) {
+            probe.zero_at = probe.calls;
+            const result = if (synced)
+                wal.appendWithSynced(probe_io, &payload, 10)
+            else
+                wal.append(probe_io, .full, &payload);
+            try std.testing.expectError(error.InputOutput, result);
+            try std.testing.expectEqual(before, wal.end);
+        }
+    }
+}
 
 test "writer: vector helper handles empty slices and short writes across boundaries" {
     var tmp = std.testing.tmpDir(.{});
