@@ -93,6 +93,15 @@ const Reporter = struct {
     }
 };
 
+// Diagnostic timestamps align unchanged workload phases with perf's monotonic clock.
+noinline fn profileMarker(phase: []const u8, boundary: []const u8) void {
+    var timestamp: std.os.linux.timespec = undefined;
+    _ = std.os.linux.clock_gettime(.MONOTONIC, &timestamp);
+    std.debug.print("PROFILE {s} {s} {d}.{d:0>9}\n", .{
+        phase, boundary, timestamp.sec, timestamp.nsec,
+    });
+}
+
 fn verify(
     db: *kv.Db,
     allocator: std.mem.Allocator,
@@ -189,6 +198,7 @@ pub fn main(init: std.process.Init) !void {
     opened = true;
 
     var checksum: u64 = 0;
+    profileMarker("readrandom", "start");
     start = report.now();
     for (0..count) |i| {
         const id = permute(i, count);
@@ -200,6 +210,7 @@ pub fn main(init: std.process.Init) !void {
         checksum +%= sample(got);
     }
     try report.emit("readrandom", start, count, checksum);
+    profileMarker("readrandom", "end");
     try verify(&db, allocator, data, .original);
 
     start = report.now();
@@ -212,6 +223,7 @@ pub fn main(init: std.process.Init) !void {
     try report.emit("readmissing", start, count, 0);
 
     checksum = 0;
+    profileMarker("scan100", "start");
     start = report.now();
     for (0..128) |i| {
         const first = (i *% 2654435761) % (count - 100);
@@ -228,6 +240,7 @@ pub fn main(init: std.process.Init) !void {
         }
     }
     try report.emit("scan100", start, 128, checksum);
+    profileMarker("scan100", "end");
     try verifyScans(&db, data);
 
     start = report.now();
