@@ -1408,7 +1408,7 @@ test "reader pages: disabled low reuse permits only bounded contiguous streaks" 
     const io = Io{ .backend = std.testing.io };
     var w = try @import("writer.zig").Writer.create(tmp.dir, io, 94, 1 << 20);
     defer w.close(io);
-    const payload: [4096]u8 = @splat(0x4e);
+    const payload: [256]u8 = @splat(0x4e);
     var offsets: [80]u64 = undefined;
     for (&offsets, 0..) |*offset, i| {
         offset.* = (try w.append(io, i, 0, "key", &payload, null)).offset;
@@ -1449,10 +1449,38 @@ test "reader pages: disabled low reuse permits only bounded contiguous streaks" 
         }
     }
     try std.testing.expect(holder.data.page_disabled.load(.monotonic));
+    const record_len = entry.header_len + 3 + payload.len + entry.crc_len;
+    var eligible_page_records: usize = 0;
+    var eligible_pages: [64]u64 = undefined;
+    var eligible_page_count: usize = 0;
+    for (offsets[7..64]) |offset| {
+        const page_offset = offset & ~@as(u64, Reader.page_bytes - 1);
+        const start: usize = @intCast(offset - page_offset);
+        if (record_len > Reader.page_bytes - start or
+            page_offset + Reader.page_bytes > holder.data.read_ahead_extent)
+        {
+            continue;
+        }
+        eligible_page_records += 1;
+        var known_page = false;
+        for (eligible_pages[0..eligible_page_count]) |known_offset| {
+            known_page = known_page or known_offset == page_offset;
+        }
+        if (!known_page) {
+            eligible_pages[eligible_page_count] = page_offset;
+            eligible_page_count += 1;
+        }
+    }
     // Crossing records stay in the streak, leaving at most the page-crossing
     // records themselves on the exact-read path after the initial seven reads.
-    try std.testing.expect(holder.data.page_lookups.load(.monotonic) >= 1024 + 50);
-    try std.testing.expect(holder.data.page_hits.load(.monotonic) >= 45);
+    try std.testing.expectEqual(
+        1024 + eligible_page_records,
+        holder.data.page_lookups.load(.monotonic),
+    );
+    try std.testing.expectEqual(
+        eligible_page_records - eligible_page_count,
+        holder.data.page_hits.load(.monotonic),
+    );
     const after_sequential = holder.data.page_lookups.load(.monotonic);
     const hits_after_sequential = holder.data.page_hits.load(.monotonic);
     for (0..64) |i| {
@@ -1486,18 +1514,23 @@ test "reader pages: sequential exception retains validation and allocation failu
     for (0..32) |i| _ = try w.append(io, i, 0, "key", &payload, null);
     const holder = try Reader.open(a, tmp.dir, io, 95);
     defer holder.release();
-    const offset = entry.entryTotal(3, payload.len) * 7;
+    const records_per_page = Reader.page_bytes / entry.entryTotal(3, payload.len);
+    const offset = entry.entryTotal(3, payload.len) * (2 * records_per_page);
+    const page_offset = offset & ~@as(u64, Reader.page_bytes - 1);
+    const page_start: usize = @intCast(offset - page_offset);
+    const record_len = entry.header_len + 3 + payload.len + entry.crc_len;
+    try std.testing.expect(record_len <= Reader.page_bytes - page_start);
     const key = @import("../cache/block_cache.zig").Key{
         .file_id = 95,
-        .offset = Reader.page_namespace,
+        .offset = Reader.page_namespace | page_offset,
     };
     const Damage = enum { header_crc, lengths, payload_crc, key, none };
     for (std.enums.values(Damage)) |damage| {
         var cache = BlockCache.init(a, io, 1 << 20);
         defer cache.deinit();
         var page: [Reader.page_bytes]u8 = undefined;
-        try disk.preadAll(w.file, io, &page, 0);
-        const start: usize = @intCast(offset);
+        try disk.preadAll(w.file, io, &page, page_offset);
+        const start = page_start;
         switch (damage) {
             .header_crc => page[start + 32] ^= 1,
             .lengths => entry.encodeHeader(page[start..][0..entry.header_len], 7, 0, 4, 4095),
@@ -1568,7 +1601,7 @@ test "reader pages: sequential exception retains validation and allocation failu
     try std.testing.expectEqual(@as(u64, 65535), holder.data.sequential_hint.load(.monotonic) >> 48);
 }
 
-test "reader pages: neighboring records share reads and appends retain the record path" {
+test "reader pages: neighboring small records share reads and appends retain exact reads" {
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
     const a = std.testing.allocator;
@@ -1576,7 +1609,7 @@ test "reader pages: neighboring records share reads and appends retain the recor
     const io = Io{ .backend = std.testing.io, .test_faults = &faults };
     var w = try @import("writer.zig").Writer.create(tmp.dir, io, 91, 1 << 20);
     defer w.close(io);
-    const payload: [4096]u8 = @splat(0x4b);
+    const payload: [256]u8 = @splat(0x4b);
     var offsets: [40]u64 = undefined;
     for (&offsets, 0..) |*offset, i| {
         offset.* = (try w.append(io, i, 0, "key", &payload, null)).offset;
@@ -1598,30 +1631,32 @@ test "reader pages: neighboring records share reads and appends retain the recor
             8192,
         ));
     }
+    try std.testing.expectEqual(@as(usize, 15), holder.data.page_lookups.load(.monotonic));
+    try std.testing.expectEqual(@as(usize, 14), holder.data.page_hits.load(.monotonic));
     try std.testing.expectEqual(@as(usize, 1), faults.read.callCount());
     try std.testing.expectEqual(
         @as(usize, @import("../cache/block_cache.zig").vlog_page_allocation_bytes),
         cache.stats().bytes,
     );
 
-    // The crossing record falls back to its exact extent; the tail was never cached.
+    // An append lies beyond the Reader's complete-page snapshot and uses an exact read.
     _ = try holder.data.readValueTo(offsets[15], "key", payload.len, .{ .buffer = &output }, &cache, 8192);
     const appended = try w.append(io, 41, 0, "key", &payload, null);
     _ = try holder.data.readValueTo(appended.offset, "key", payload.len, .{ .buffer = &output }, &cache, 8192);
-    try std.testing.expectEqual(@as(usize, 3), faults.read.callCount());
+    try std.testing.expectEqual(@as(usize, 2), faults.read.callCount());
 
     var failing = std.testing.FailingAllocator.init(a, .{ .fail_index = 0 });
     try std.testing.expectError(error.OutOfMemory, holder.data.readValueTo(
-        offsets[1],
+        offsets[0],
         "key",
         payload.len,
         .{ .allocator = failing.allocator() },
         &cache,
         8192,
     ));
-    try std.testing.expectEqual(@as(usize, 3), faults.read.callCount());
+    try std.testing.expectEqual(@as(usize, 2), faults.read.callCount());
     try std.testing.expectError(error.VLogCorrupted, holder.data.readValueTo(
-        offsets[1],
+        offsets[0],
         "bad",
         payload.len,
         .{ .allocator = failing.allocator() },
@@ -1652,7 +1687,7 @@ test "reader pages: every requested record validates before result allocation" {
         defer cache.deinit();
         var page: [Reader.page_bytes]u8 = undefined;
         try disk.preadAll(w.file, io, &page, 0);
-        const start: usize = @intCast(offsets[1]);
+        const start: usize = @intCast(offsets[0]);
         switch (damage) {
             .header_crc => page[start + 32] ^= 1,
             .lengths => entry.encodeHeader(page[start..][0..entry.header_len], 1, 0, 4, 4095),
@@ -1662,7 +1697,7 @@ test "reader pages: every requested record validates before result allocation" {
         held.release();
         var failing = std.testing.FailingAllocator.init(a, .{ .fail_index = 0 });
         try std.testing.expectError(error.VLogCorrupted, holder.data.readValueTo(
-            offsets[1],
+            offsets[0],
             "key",
             payload.len,
             .{ .allocator = failing.allocator() },

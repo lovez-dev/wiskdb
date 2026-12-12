@@ -36,6 +36,9 @@ jobs:
           - platform: windows-x64
             runner: windows-2025
             optimize: debug
+          - platform: windows-x64-safe
+            runner: windows-2025
+            optimize: safe
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
       - uses: mlugg/setup-zig@d1434d08867e3ee9daa34448df10607b98908d29 # v2
@@ -51,6 +54,12 @@ jobs:
         shell: bash
       - name: Format, test, and build examples
         run: zig build fmt test examples -j2 -Doptimize=${{ matrix.optimize }} --summary all
+        shell: bash
+      - name: Benchmark self-tests and Fast build without timing
+        if: matrix.optimize == 'safe'
+        run: |
+          zig build test-bench -j2 -Doptimize=safe --summary all
+          zig build bench -j2 -Doptimize=fast --summary all
         shell: bash
       - name: Verify source remained unchanged
         if: always()
