@@ -20,7 +20,7 @@ pub const Manager = struct {
     next_id: u64,
     threshold: u64,
     /// Set from the shared cache before this manager is published to readers.
-    cache_budget: usize = 0,
+    cache_budget: ?usize = null,
     /// Retained reader handles keyed by file id; the cache itself is the
     /// "active reader" ref that deletion logic must respect.
     readers: std.AutoHashMap(u64, *reader.Reader.Holder),

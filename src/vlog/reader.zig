@@ -83,7 +83,7 @@ pub const Reader = struct {
         io: Io,
         file_id: u64,
     ) (disk.File.OpenError || std.fmt.BufPrintError || std.mem.Allocator.Error)!*Holder {
-        return openWithCacheBudget(allocator, dir, io, file_id, 0);
+        return openWithCacheBudget(allocator, dir, io, file_id, null);
     }
 
     /// Geometry is fixed from actual open-time EOF and effective cache budget.
@@ -94,14 +94,14 @@ pub const Reader = struct {
         dir: disk.Dir,
         io: Io,
         file_id: u64,
-        cache_budget: usize,
+        cache_budget: ?usize,
     ) (disk.File.OpenError || std.fmt.BufPrintError || std.mem.Allocator.Error)!*Holder {
         var name_buf: [32]u8 = undefined;
         const name = try std.fmt.bufPrint(&name_buf, "{d:0>6}.vlog", .{file_id});
         const file = try dir.openFile(io.backend, name, .{ .mode = .read_only });
         errdefer file.close(io.backend);
         const extent = file.length(io.backend) catch 0;
-        const size: usize = if (cache_budget > 0 and extent >= cache_budget)
+        const size: usize = if (cache_budget != null and extent >= cache_budget.?)
             @import("../cache/block_cache.zig").vlog_small_page_bytes
         else
             page_bytes;
@@ -1124,6 +1124,9 @@ test "reader adaptive pages: open extent selects below equal and above effective
         try std.testing.expectEqual(size, holder.data.checked_page_bytes);
         try std.testing.expectEqual(extent & ~@as(u64, size - 1), holder.data.read_ahead_extent);
     }
+    const zero_budget = try Reader.openWithCacheBudget(a, tmp.dir, io, 801, 0);
+    defer zero_budget.release();
+    try std.testing.expectEqual(@as(usize, 8192), zero_budget.data.checked_page_bytes);
     const direct = try Reader.open(a, tmp.dir, io, 801);
     defer direct.release();
     try std.testing.expectEqual(@as(usize, Reader.page_bytes), direct.data.checked_page_bytes);
