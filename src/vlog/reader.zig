@@ -3635,8 +3635,8 @@ test "reader scan crossing: neighbor OOM short read and requested faults retain 
     for (0..5) |scenario| {
         var tmp = std.testing.tmpDir(.{});
         defer tmp.cleanup();
-        var faults: disk.Faults = .{};
-        const io = Io{ .backend = std.testing.io, .faults = &faults };
+        var faults: disk.TestFaults = .{};
+        const io = Io{ .backend = std.testing.io, .test_faults = &faults };
         const file = try tmp.dir.createFile(io.backend, "000083.vlog", .{ .read = true });
         defer file.close(io.backend);
         var bytes: [2 * size]u8 = @splat(0);
@@ -3679,5 +3679,66 @@ test "reader scan crossing: neighbor OOM short read and requested faults retain 
         cursor.clear();
         cache.invalidateFile(83);
         try std.testing.expectEqual(@as(usize, 0), cache.stats().bytes);
+    }
+}
+
+test "reader scan crossing: concurrent invalidation and cache switching preserve assembled records" {
+    const Context = struct {
+        cache: *BlockCache,
+        ready: std.atomic.Value(bool) = .init(false),
+        stop: std.atomic.Value(bool) = .init(false),
+        fn run(self: *@This()) void {
+            self.ready.store(true, .release);
+            while (!self.stop.load(.acquire)) {
+                self.cache.invalidateFile(84);
+                std.atomic.spinLoopHint();
+            }
+        }
+    };
+    const a = std.testing.allocator;
+    const io = Io{ .backend = std.testing.io };
+    const size = 8192;
+    const start = size - 16;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const file = try tmp.dir.createFile(io.backend, "000084.vlog", .{ .read = true });
+    defer file.close(io.backend);
+    var bytes: [2 * size]u8 = @splat(0);
+    crossPageTestFrame(&bytes, start, "key", "value");
+    try disk.pwriteAll(file, io, &bytes, 0);
+    const holder = try Reader.open(a, tmp.dir, io, 84);
+    defer holder.release();
+    holder.data.checked_page_bytes = size;
+    holder.data.read_ahead_extent = bytes.len;
+    var first = BlockCache.init(a, io, size + size / 64);
+    defer first.deinit();
+    var second = BlockCache.init(a, io, size + size / 64);
+    defer second.deinit();
+    var context: Context = .{ .cache = &first };
+    const thread = try std.Thread.spawn(.{}, Context.run, .{&context});
+    defer {
+        context.stop.store(true, .release);
+        thread.join();
+    }
+    while (!context.ready.load(.acquire)) std.atomic.spinLoopHint();
+    var cursor: ScanPageCursor = .{};
+    defer cursor.clear();
+    var output: [5]u8 = undefined;
+    for (0..128) |i| {
+        cursor.clear();
+        cursor.retain(&first, 84, 0, try first.loadVlogPageSized(.{
+            .file_id = 84,
+            .offset = Reader.page_namespace,
+        }, file, io, size));
+        const selected = if (i % 2 == 0) &first else &second;
+        try std.testing.expectEqualStrings("value", try holder.data.readScanValueTo(
+            start, "key", 5, .{ .buffer = &output }, selected, 8192, &cursor,
+        ));
+        if (selected == &first) {
+            try std.testing.expect(cursor.cache == &first);
+            try std.testing.expectEqual(@as(u64, size), cursor.page_offset);
+        } else {
+            try std.testing.expect(cursor.page == null);
+        }
     }
 }
