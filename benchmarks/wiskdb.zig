@@ -93,6 +93,15 @@ const Reporter = struct {
     }
 };
 
+// Diagnostic markers use the same monotonic clock as perf --clockid mono.
+noinline fn profileMarker(phase: []const u8, boundary: []const u8) void {
+    var timestamp: std.os.linux.timespec = undefined;
+    _ = std.os.linux.clock_gettime(.MONOTONIC, &timestamp);
+    std.debug.print("PROFILE {s} {s} {d}.{d:0>9}\n", .{
+        phase, boundary, timestamp.sec, timestamp.nsec,
+    });
+}
+
 fn verify(
     db: *kv.Db,
     allocator: std.mem.Allocator,
@@ -188,18 +197,25 @@ pub fn main(init: std.process.Init) !void {
     db = try kv.openPath(allocator, io, path, options);
     opened = true;
 
+    // Repeat unchanged read loops only in this diagnostic binary, never for acceptance.
+    const diagnostic_repeats: usize = 64;
     var checksum: u64 = 0;
-    start = report.now();
-    for (0..count) |i| {
-        const id = permute(i, count);
-        const got = (try db.get(&data.keys[id])) orelse return error.MissingKey;
-        defer allocator.free(got);
-        if (!matchesSample(got, data.value(id, false))) {
-            return error.ValueMismatch;
+    profileMarker("readrandom", "start");
+    for (0..diagnostic_repeats) |_| {
+        checksum = 0;
+        start = report.now();
+        for (0..count) |i| {
+            const id = permute(i, count);
+            const got = (try db.get(&data.keys[id])) orelse return error.MissingKey;
+            defer allocator.free(got);
+            if (!matchesSample(got, data.value(id, false))) {
+                return error.ValueMismatch;
+            }
+            checksum +%= sample(got);
         }
-        checksum +%= sample(got);
+        try report.emit("readrandom", start, count, checksum);
     }
-    try report.emit("readrandom", start, count, checksum);
+    profileMarker("readrandom", "end");
     try verify(&db, allocator, data, .original);
 
     start = report.now();
@@ -211,23 +227,27 @@ pub fn main(init: std.process.Init) !void {
     }
     try report.emit("readmissing", start, count, 0);
 
-    checksum = 0;
-    start = report.now();
-    for (0..128) |i| {
-        const first = (i *% 2654435761) % (count - 100);
-        const items = try db.scan(&data.keys[first], &data.keys[first + 100]);
-        defer db.freeScan(items);
-        if (items.len != 100) return error.ScanCountMismatch;
-        for (items, 0..) |item, j| {
-            if (!std.mem.eql(u8, item.key, &data.keys[first + j]) or
-                !matchesSample(item.value, data.value(first + j, false)))
-            {
-                return error.ScanValueMismatch;
+    profileMarker("scan100", "start");
+    for (0..diagnostic_repeats) |_| {
+        checksum = 0;
+        start = report.now();
+        for (0..128) |i| {
+            const first = (i *% 2654435761) % (count - 100);
+            const items = try db.scan(&data.keys[first], &data.keys[first + 100]);
+            defer db.freeScan(items);
+            if (items.len != 100) return error.ScanCountMismatch;
+            for (items, 0..) |item, j| {
+                if (!std.mem.eql(u8, item.key, &data.keys[first + j]) or
+                    !matchesSample(item.value, data.value(first + j, false)))
+                {
+                    return error.ScanValueMismatch;
+                }
+                checksum +%= sample(item.value);
             }
-            checksum +%= sample(item.value);
         }
+        try report.emit("scan100", start, 128, checksum);
     }
-    try report.emit("scan100", start, 128, checksum);
+    profileMarker("scan100", "end");
     try verifyScans(&db, data);
 
     start = report.now();
