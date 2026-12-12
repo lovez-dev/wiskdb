@@ -132,13 +132,25 @@ pub const Reader = struct {
             // A complete read proves the record extent, without a separate
             // header preflight or stat. No result storage exists before CRCs,
             // exact lengths and key identity have all been checked.
-            const value = try self.validatedValue(bytes, expected_key, value_len);
-            const result = try target.copy(value);
             if (cache_enabled and cache.?.canStore(cache_key, record_len)) {
-                var held = cache.?.insertVerifiedVlogCopy(cache_key, bytes) catch return result;
-                held.release();
+                self.noteValidation();
+                const cached = cache.?.insertVerifiedVlogCopyExpected(
+                    cache_key,
+                    bytes,
+                    expected_key,
+                    value_len,
+                ) catch |err| switch (err) {
+                    error.OutOfMemory => null,
+                    else => return err,
+                };
+                if (cached) |held| {
+                    var pinned = held;
+                    defer pinned.release();
+                    return target.copy(pinned.value());
+                }
             }
-            return result;
+            const value = try self.validatedValue(bytes, expected_key, value_len);
+            return target.copy(value);
         }
 
         // Large values retain the allocation-safe header/extent preflight and
@@ -304,15 +316,19 @@ pub const Reader = struct {
         return target.copy(value);
     }
 
+    fn noteValidation(self: *Reader) void {
+        if (comptime @import("builtin").is_test) {
+            _ = self.validation_checks.fetchAdd(1, .monotonic);
+        }
+    }
+
     fn validatedValue(
         self: *Reader,
         record: []const u8,
         expected_key: []const u8,
         value_len: usize,
     ) error{ VLogCorrupted, UnsupportedFormatVersion }![]const u8 {
-        if (comptime @import("builtin").is_test) {
-            _ = self.validation_checks.fetchAdd(1, .monotonic);
-        }
+        self.noteValidation();
         const decoded = try entry.decodeRecord(record);
         if (decoded.value.len != value_len or !std.mem.eql(u8, decoded.key, expected_key)) {
             return error.VLogCorrupted;
@@ -639,6 +655,7 @@ test "reader verified cache: trusted hits skip CRC but raw records and pages rev
     var result: [5]u8 = undefined;
     _ = try holder.data.readValueTo(pointer.offset, "key", 5, .{ .buffer = &result }, &cache, 8192);
     const checks = holder.data.validation_checks.load(.monotonic);
+    try std.testing.expectEqual(@as(usize, 1), checks);
     const locks = cache.profiles().lookup.acquisitions;
     _ = try holder.data.readValueTo(pointer.offset, "key", 5, .{ .buffer = &result }, &cache, 8192);
     try std.testing.expectEqualStrings("value", &result);
@@ -698,6 +715,15 @@ test "reader verified cache: trusted hits skip CRC but raw records and pages rev
     ));
     try std.testing.expect(!failing.has_induced_failure);
     cache.invalidateFile(109);
+
+    var cache_oom_allocator = std.testing.FailingAllocator.init(a, .{ .fail_index = 0 });
+    var cache_oom = BlockCache.init(cache_oom_allocator.allocator(), io, 1 << 20);
+    defer cache_oom.deinit();
+    const before_oom = holder.data.validation_checks.load(.monotonic);
+    _ = try holder.data.readValueTo(pointer.offset, "key", 5, .{ .buffer = &result }, &cache_oom, 8192);
+    try std.testing.expectEqual(before_oom + 2, holder.data.validation_checks.load(.monotonic));
+    try std.testing.expect(cache_oom_allocator.has_induced_failure);
+    try std.testing.expectEqual(@as(usize, 0), cache_oom.stats().bytes);
 
     // Raw pages never inherit verification from any neighboring record.
     var page: [Reader.page_bytes]u8 = @splat(0);

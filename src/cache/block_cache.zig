@@ -147,6 +147,20 @@ test "block cache verified: domains isolate raw bytes and preserve duplicate win
     try std.testing.expect(!loser.matches("other", 1));
     try std.testing.expectEqualStrings("value", loser.value());
     loser.release();
+    try std.testing.expectError(error.VLogCorrupted, cache.insertVerifiedVlogCopyExpected(
+        key,
+        testVlogRecord(9, "other", "x", &bytes),
+        "other",
+        1,
+    ));
+    var expected = try cache.insertVerifiedVlogCopyExpected(
+        key,
+        testVlogRecord(9, "key", "value", &bytes),
+        "key",
+        5,
+    );
+    try std.testing.expectEqual(@as(u64, 7), expected.header().seq);
+    expected.release();
     try std.testing.expect(cache.acquire(key) == null);
     var raw = try cache.insertCopy(key, "unvalidated");
     const before = cache.profiles().lookup.acquisitions;
@@ -183,6 +197,8 @@ test "block cache verified: malformed admission precedes allocation and OOM clea
         corrupt[position] ^= 1;
         try std.testing.expectError(error.VLogCorrupted, cache.insertVerifiedVlogCopy(key, corrupt[0..record.len]));
     }
+    try std.testing.expectError(error.VLogCorrupted, cache.insertVerifiedVlogCopyExpected(key, record, "bad", 5));
+    try std.testing.expectError(error.VLogCorrupted, cache.insertVerifiedVlogCopyExpected(key, record, "key", 4));
     try std.testing.expect(!failing.has_induced_failure);
     try std.testing.expectError(error.OutOfMemory, cache.insertVerifiedVlogCopy(key, record));
     try std.testing.expect(failing.has_induced_failure);
@@ -766,21 +782,49 @@ pub const BlockCache = struct {
         return null;
     }
 
-    /// Copies validated bytes into a private immutable allocation. Validation
-    /// precedes allocation, and duplicate winners retain their own metadata.
+    /// Copies a complete record into a private immutable allocation after verifying
+    /// its framing and CRC. Duplicate winners retain their own header metadata.
     pub fn insertVerifiedVlogCopy(
         self: *BlockCache,
         key: Key,
         bytes: []const u8,
     ) !VerifiedVlogHandle {
         const decoded = try vlog_format.decodeRecord(bytes);
+        return self.insertVerifiedVlogRecord(key, bytes, decoded.header);
+    }
+
+    /// As above, additionally binds admission to the SST pointer identity before
+    /// any allocation. This allows readers to use admission as their one check.
+    pub fn insertVerifiedVlogCopyExpected(
+        self: *BlockCache,
+        key: Key,
+        bytes: []const u8,
+        expected_key: []const u8,
+        value_len: usize,
+    ) !VerifiedVlogHandle {
+        const decoded = try vlog_format.decodeRecord(bytes);
+        if (decoded.value.len != value_len or !std.mem.eql(u8, decoded.key, expected_key)) {
+            return error.VLogCorrupted;
+        }
+        var held = try self.insertVerifiedVlogRecord(key, bytes, decoded.header);
+        errdefer held.release();
+        if (!held.matches(expected_key, value_len)) return error.VLogCorrupted;
+        return held;
+    }
+
+    fn insertVerifiedVlogRecord(
+        self: *BlockCache,
+        key: Key,
+        bytes: []const u8,
+        header: vlog_format.Header,
+    ) !VerifiedVlogHandle {
         const shard = &self.shards[self.shardIndex(key)];
         const data = try shard.allocator.dupe(u8, bytes);
         return .fromHandle(try shard.insertDomainOwned(.verified(key), .{
             .data = data,
             .allocation = data,
             .allocator = shard.allocator,
-        }, decoded.header));
+        }, header));
     }
 
     pub const EitherHandle = struct {
