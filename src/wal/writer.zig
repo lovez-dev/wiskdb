@@ -68,6 +68,71 @@ pub const Wal = struct {
         self.end = next_end;
     }
 
+    /// Append a fragmented batch with up to four frames per vector write.
+    /// Payload must exceed max_payload_len; smaller batches use append/appendWithSynced.
+    /// Payload bytes are borrowed for this call; no payload copying or allocation
+    /// is needed. The optional watermark requires the same durable-value contract
+    /// as appendWithSynced. This method does not reserve EOF or perform barriers.
+    /// Logical end advances only after the entire batch succeeds. On any error,
+    /// the caller must stop writes or truncate the physical tail to the old end.
+    pub fn appendBatch(
+        self: *Wal,
+        io: Io,
+        payload: []const u8,
+        synced_seq: ?u64,
+    ) Io.file.WritePositionalError!void {
+        std.debug.assert(payload.len > max_payload_len);
+        const frame_count = 1 + (payload.len - 1) / max_payload_len;
+        const headers_len = std.math.mul(u64, frame_count, frame_header_len) catch
+            return error.FileTooBig;
+        var encoded_len = std.math.add(u64, payload.len, headers_len) catch
+            return error.FileTooBig;
+        if (synced_seq != null) {
+            encoded_len = std.math.add(u64, encoded_len, frame_header_len + 8) catch
+                return error.FileTooBig;
+        }
+        const next_end = std.math.add(u64, self.end, encoded_len) catch
+            return error.FileTooBig;
+
+        var sequence: [8]u8 = undefined;
+        if (synced_seq) |seq| coding.putU64(&sequence, seq);
+        var marker_pending = synced_seq != null;
+        var pos: usize = 0;
+        var offset = self.end;
+        while (pos < payload.len or marker_pending) {
+            var headers: [4][frame_header_len]u8 = undefined;
+            var slices: [8][]const u8 = undefined;
+            var count: usize = 0;
+            var group_len: u64 = 0;
+            while (count < headers.len and pos < payload.len) {
+                const len = @min(payload.len - pos, max_payload_len);
+                const end = pos + len;
+                const kind: FrameType = if (pos == 0) .first else if (end == payload.len)
+                    .last
+                else
+                    .middle;
+                const fragment = payload[pos..end];
+                encodeHeader(&headers[count], kind, @intCast(len), crc.crc32(fragment));
+                slices[count * 2] = &headers[count];
+                slices[count * 2 + 1] = fragment;
+                group_len += frame_header_len + len;
+                count += 1;
+                pos = end;
+            }
+            if (pos == payload.len and marker_pending and count < headers.len) {
+                encodeHeader(&headers[count], .synced, 8, crc.crc32(&sequence));
+                slices[count * 2] = &headers[count];
+                slices[count * 2 + 1] = &sequence;
+                group_len += frame_header_len + sequence.len;
+                count += 1;
+                marker_pending = false;
+            }
+            try disk.pwritevAll(self.file, io, slices[0 .. count * 2], offset);
+            offset += group_len;
+        }
+        self.end = next_end;
+    }
+
     /// Append a complete batch and its watermark using the normal frame format.
     /// The batch must contain full values or reference already synced VLogs.
     /// The caller must fsync the WAL and its directory before acknowledging.
@@ -452,4 +517,288 @@ test "writer: failed close trim leaves only confirmed frames before the zero suf
     try std.testing.expect((try replay.next(io)) == null);
     try std.testing.expectEqual(end, replay.truncate_at);
     try std.testing.expectEqual(@as(u64, 9), replay.synced_seq);
+}
+
+// Delegate actual writes with the original backend userdata. Only the positional
+// write callback is intercepted, so tests can model short writes on every OS.
+const VectorWriteProbe = struct {
+    calls: usize = 0,
+    max_bytes: usize = std.math.maxInt(usize),
+    fail_at: ?usize = null,
+    zero_at: ?usize = null,
+    fail_from_offset: ?u64 = null,
+
+    fn write(
+        raw: ?*anyopaque,
+        file: disk.File,
+        header: []const u8,
+        buffers: []const []const u8,
+        splat: usize,
+        offset: u64,
+    ) disk.File.WritePositionalError!usize {
+        const self: *@This() = @ptrCast(@alignCast(raw.?));
+        const call = self.calls;
+        self.calls += 1;
+        std.debug.assert(header.len == 0 and splat == 1 and buffers.len <= 8);
+        if (self.fail_at == call) return error.InputOutput;
+        if (self.fail_from_offset) |limit| {
+            if (offset >= limit) return error.InputOutput;
+        }
+        if (self.zero_at == call) return 0;
+        var clipped: [8][]const u8 = undefined;
+        var remaining = self.max_bytes;
+        var count: usize = 0;
+        for (buffers) |bytes| {
+            if (remaining == 0) break;
+            const len = @min(bytes.len, remaining);
+            if (len == 0) continue;
+            clipped[count] = bytes[0..len];
+            count += 1;
+            remaining -= len;
+        }
+        return std.testing.io.vtable.fileWritePositional(
+            std.testing.io.userdata,
+            file,
+            &.{},
+            clipped[0..count],
+            1,
+            offset,
+        );
+    }
+
+    fn io(self: *@This(), vtable: *std.Io.VTable, faults: ?*disk.TestFaults) Io {
+        vtable.* = std.testing.io.vtable.*;
+        vtable.fileWritePositional = write;
+        return .{
+            .backend = .{ .userdata = self, .vtable = vtable },
+            .test_faults = faults,
+        };
+    }
+};
+
+test "writer: vector helper handles empty slices and short writes across boundaries" {
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const io = Io{ .backend = std.testing.io };
+    var wal = try Wal.create(tmp.dir, io, "short.wal");
+    defer wal.close(io);
+    var probe = VectorWriteProbe{ .max_bytes = 1 };
+    var vtable: std.Io.VTable = undefined;
+    var faults: disk.TestFaults = .{};
+    const short_io = probe.io(&vtable, &faults);
+    faults.write.arm(wal.file.handle, std.math.maxInt(usize));
+    const slices: []const []const u8 = &.{ "", "header", "", "payload", "", "sequence", "" };
+    try disk.pwritevAll(wal.file, short_io, slices, 3);
+    var actual: [21]u8 = undefined;
+    try disk.preadAll(wal.file, io, &actual, 3);
+    try std.testing.expectEqualStrings("headerpayloadsequence", &actual);
+    try std.testing.expectEqual(actual.len, probe.calls);
+    try std.testing.expectEqual(probe.calls, faults.write.callCount());
+    try disk.pwritevAll(wal.file, short_io, &.{ "", "" }, 0);
+    try std.testing.expectEqual(actual.len, probe.calls);
+
+    // Splitting a returned count across several segments also leaves the caller's
+    // borrowed descriptors unchanged, including empty segments.
+    probe.max_bytes = 9;
+    try disk.pwritevAll(wal.file, short_io, slices, 0);
+    try disk.preadAll(wal.file, io, &actual, 0);
+    try std.testing.expectEqualStrings("headerpayloadsequence", &actual);
+    try std.testing.expectEqualStrings("header", slices[1]);
+    try std.testing.expectEqualStrings("payload", slices[3]);
+}
+
+test "writer: vector helper rejects overflow and zero progress and counts physical faults" {
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const io = Io{ .backend = std.testing.io };
+    var wal = try Wal.create(tmp.dir, io, "errors.wal");
+    defer wal.close(io);
+    var probe = VectorWriteProbe{ .max_bytes = 1 };
+    var vtable: std.Io.VTable = undefined;
+    var faults: disk.TestFaults = .{};
+    const short_io = probe.io(&vtable, &faults);
+    faults.write.arm(wal.file.handle, 1);
+    try std.testing.expectError(error.FileTooBig, disk.pwritevAll(
+        wal.file,
+        short_io,
+        &.{ "x", "y" },
+        std.math.maxInt(u64) - 1,
+    ));
+    try std.testing.expectEqual(@as(usize, 0), probe.calls);
+    try std.testing.expectEqual(@as(usize, 0), faults.write.callCount());
+    try std.testing.expectError(error.InputOutput, disk.pwritevAll(
+        wal.file,
+        short_io,
+        &.{ "ab", "cd" },
+        0,
+    ));
+    try std.testing.expectEqual(@as(usize, 1), probe.calls);
+    try std.testing.expectEqual(@as(usize, 2), faults.write.callCount());
+    try std.testing.expectEqual(@as(u64, 1), try wal.file.length(io.backend));
+    faults.write.disarm();
+
+    probe.zero_at = probe.calls;
+    try std.testing.expectError(error.InputOutput, disk.pwritevAll(
+        wal.file,
+        short_io,
+        &.{"more"},
+        1,
+    ));
+    try std.testing.expectEqual(@as(u64, 1), try wal.file.length(io.backend));
+    probe.zero_at = null;
+    probe.fail_at = probe.calls + 1;
+    try std.testing.expectError(error.InputOutput, disk.pwritevAll(
+        wal.file,
+        short_io,
+        &.{ "ab", "cd" },
+        1,
+    ));
+    try std.testing.expectEqual(@as(u64, 2), try wal.file.length(io.backend));
+}
+
+test "writer: vector batches preserve legacy bytes at fragment and group boundaries" {
+    const allocator = std.testing.allocator;
+    const io = Io{ .backend = std.testing.io };
+    for ([_]usize{
+        max_payload_len + 1,
+        2 * @as(usize, max_payload_len),
+        3 * @as(usize, max_payload_len),
+        4 * @as(usize, max_payload_len),
+        4 * @as(usize, max_payload_len) + 1,
+        8 * @as(usize, max_payload_len),
+        1024 * 1024 + 13,
+    }) |len| {
+        for ([_]?u64{ null, 0, 0x1122334455667788 }) |sequence| {
+            var tmp = std.testing.tmpDir(.{});
+            defer tmp.cleanup();
+            var legacy = try Wal.create(tmp.dir, io, "legacy.wal");
+            defer legacy.close(io);
+            var vector = try Wal.create(tmp.dir, io, "vector.wal");
+            defer vector.close(io);
+            const payload = try allocator.alloc(u8, len);
+            defer allocator.free(payload);
+            for (payload, 0..) |*byte, index| byte.* = @truncate(index *% 37);
+            var pos: usize = 0;
+            while (pos < len) {
+                const end = pos + @min(len - pos, max_payload_len);
+                const kind: FrameType = if (pos == 0) .first else if (end == len)
+                    .last
+                else
+                    .middle;
+                try legacy.append(io, kind, payload[pos..end]);
+                pos = end;
+            }
+            if (sequence) |seq| try legacy.appendSynced(io, seq);
+            try vector.appendBatch(io, payload, sequence);
+            try std.testing.expectEqual(legacy.end, vector.end);
+            try std.testing.expectEqual(@as(u64, 0), vector.reserved_length);
+            try std.testing.expectEqual(vector.end, try vector.file.length(io.backend));
+            const expected = try allocator.alloc(u8, @intCast(legacy.end));
+            defer allocator.free(expected);
+            const actual = try allocator.alloc(u8, expected.len);
+            defer allocator.free(actual);
+            try disk.preadAll(legacy.file, io, expected, 0);
+            try disk.preadAll(vector.file, io, actual, 0);
+            try std.testing.expectEqualSlices(u8, expected, actual);
+
+            const replay_buffer = try allocator.alloc(u8, len);
+            defer allocator.free(replay_buffer);
+            var replay = @import("reader.zig").Replay.init(vector.file, replay_buffer);
+            try std.testing.expectEqualSlices(u8, payload, (try replay.next(io)).?.batch);
+            if (sequence) |seq| {
+                try std.testing.expectEqual(seq, (try replay.next(io)).?.synced);
+            }
+            try std.testing.expect((try replay.next(io)) == null);
+            try std.testing.expectEqual(vector.end, replay.truncate_at);
+        }
+    }
+}
+
+test "writer: vector batch short writes and failed tails retain rollback boundary" {
+    const io = Io{ .backend = std.testing.io };
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var wal = try Wal.create(tmp.dir, io, "rollback-vector.wal");
+    defer wal.close(io);
+    try wal.append(io, .full, "before");
+    const before = wal.end;
+    const payload = try std.testing.allocator.alloc(u8, 5 * @as(usize, max_payload_len) + 19);
+    defer std.testing.allocator.free(payload);
+    @memset(payload, 0x5a);
+    var probe = VectorWriteProbe{ .max_bytes = 19, .fail_at = 5 };
+    var vtable: std.Io.VTable = undefined;
+    const short_io = probe.io(&vtable, null);
+    try std.testing.expectError(error.InputOutput, wal.appendBatch(short_io, payload, 7));
+    try std.testing.expectEqual(before, wal.end);
+    try std.testing.expect(try wal.file.length(io.backend) > before);
+    try wal.truncateTo(io, before);
+    probe.fail_at = null;
+    probe.max_bytes = std.math.maxInt(usize);
+    probe.fail_from_offset = before + 4 * (frame_header_len + @as(u64, max_payload_len));
+    try std.testing.expectError(error.InputOutput, wal.appendBatch(short_io, payload, 7));
+    try std.testing.expectEqual(before, wal.end);
+    try std.testing.expectEqual(probe.fail_from_offset.?, try wal.file.length(io.backend));
+    try wal.truncateTo(io, before);
+    probe.fail_from_offset = null;
+    // Cross headers, payloads, group boundaries, and the final sequence payload.
+    probe.max_bytes = 8193;
+    try wal.appendBatch(short_io, payload, 7);
+    const replay_buffer = try std.testing.allocator.alloc(u8, payload.len);
+    defer std.testing.allocator.free(replay_buffer);
+    var replay = @import("reader.zig").Replay.init(wal.file, replay_buffer);
+    try std.testing.expectEqualStrings("before", (try replay.next(io)).?.batch);
+    try std.testing.expectEqualSlices(u8, payload, (try replay.next(io)).?.batch);
+    try std.testing.expectEqual(@as(u64, 7), (try replay.next(io)).?.synced);
+    try std.testing.expect((try replay.next(io)) == null);
+    try std.testing.expectEqual(wal.end, replay.truncate_at);
+
+    const end = wal.end;
+    probe.zero_at = probe.calls;
+    try std.testing.expectError(error.InputOutput, wal.appendBatch(short_io, payload, null));
+    try std.testing.expectEqual(end, wal.end);
+    try wal.truncateTo(io, end);
+    probe.zero_at = null;
+
+    wal.end = std.math.maxInt(u64) - payload.len;
+    const calls = probe.calls;
+    try std.testing.expectError(error.FileTooBig, wal.appendBatch(short_io, payload, null));
+    try std.testing.expectError(error.FileTooBig, wal.appendBatch(short_io, payload, 7));
+    try std.testing.expectEqual(calls, probe.calls);
+    wal.end = end;
+}
+
+test "writer: truncated vector batch tails retain only complete replay boundaries" {
+    const io = Io{ .backend = std.testing.io };
+    const payload = try std.testing.allocator.alloc(u8, 5 * @as(usize, max_payload_len) + 19);
+    defer std.testing.allocator.free(payload);
+    @memset(payload, 0x6b);
+    const replay_buffer = try std.testing.allocator.alloc(u8, payload.len);
+    defer std.testing.allocator.free(replay_buffer);
+    const batch_len = payload.len + 6 * frame_header_len;
+    for ([_]usize{
+        1,
+        frame_header_len + 7,
+        4 * (frame_header_len + @as(usize, max_payload_len)),
+        batch_len - 1,
+        batch_len,
+        batch_len + frame_header_len + 7,
+    }) |tail_len| {
+        var tmp = std.testing.tmpDir(.{});
+        defer tmp.cleanup();
+        var wal = try Wal.create(tmp.dir, io, "torn-vector.wal");
+        defer wal.close(io);
+        try wal.append(io, .full, "before");
+        const before = wal.end;
+        try wal.appendBatch(io, payload, 9);
+        try wal.truncateTo(io, before + tail_len);
+        var replay = @import("reader.zig").Replay.init(wal.file, replay_buffer);
+        try std.testing.expectEqualStrings("before", (try replay.next(io)).?.batch);
+        if (tail_len >= batch_len) {
+            try std.testing.expectEqualSlices(u8, payload, (try replay.next(io)).?.batch);
+        }
+        try std.testing.expect((try replay.next(io)) == null);
+        try std.testing.expectEqual(@as(u64, 0), replay.synced_seq);
+        const expected = before + if (tail_len >= batch_len) batch_len else @as(usize, 0);
+        try std.testing.expectEqual(expected, replay.truncate_at);
+    }
 }
