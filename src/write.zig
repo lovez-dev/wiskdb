@@ -1271,9 +1271,11 @@ test "full-value WAL: durable watermark never bypasses VLog publication barriers
         @memset(historical, 'h');
         try db.put("historical-pointer", historical);
         db.worker.waitIdle();
-        db.write_mutex.lockUncancelable(io);
-        _ = try file_ids.appendVlogLocked(&db, 1, 0, "unsynced-tail", &value, crc.crc32(&value));
-        db.write_mutex.unlock(io);
+        {
+            db.write_mutex.lockUncancelable(io);
+            defer db.write_mutex.unlock(io);
+            _ = try file_ids.appendVlogLocked(&db, 1, 0, "unsynced-tail", &value, crc.crc32(&value));
+        }
         try db.put("durable", &value);
         try std.testing.expect(db.vlog.writer.content_dirty);
         try std.testing.expect(db.vlog.replayable.count() != 0);
@@ -1317,6 +1319,7 @@ test "full-value WAL: durable watermark never bypasses VLog publication barriers
         });
         defer reopened.deinit();
         try expectBatch(&reopened, &.{.{ .put = .{ .key = "durable", .value = &value } }});
+        try expectBatch(&reopened, &.{.{ .put = .{ .key = "historical-pointer", .value = historical } }});
     }
 }
 
