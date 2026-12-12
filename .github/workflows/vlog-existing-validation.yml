@@ -1,0 +1,68 @@
+name: VLog existing-page candidate validation
+
+on:
+  push:
+    branches: [perf/vlog-prefetch-existing-hits]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: vlog-existing-validation-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  verify:
+    name: ${{ matrix.runner }} (${{ matrix.optimize }})
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 30
+    strategy:
+      fail-fast: false
+      matrix:
+        runner: [ubuntu-24.04, windows-2025]
+        optimize: [debug, safe]
+    defaults:
+      run:
+        shell: bash
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+      - uses: mlugg/setup-zig@d1434d08867e3ee9daa34448df10607b98908d29 # v2
+        with:
+          version: 0.17.1
+      - name: Record exact source identity
+        run: |
+          mkdir -p out/vlog-existing-validation
+          git rev-parse HEAD > out/vlog-existing-validation/commit.txt
+          git status --porcelain > out/vlog-existing-validation/worktree.txt
+          sha256sum src/vlog/reader.zig > out/vlog-existing-validation/source-before.sha256
+          zig version > out/vlog-existing-validation/zig-version.txt
+      - name: Full tests, formatting, and examples
+        run: |
+          set -o pipefail
+          zig build fmt test examples -j2 -Doptimize=${{ matrix.optimize }} --summary all 2>&1 | tee out/vlog-existing-validation/full.log
+      - name: Benchmark validation self-tests
+        if: matrix.optimize == 'safe'
+        run: |
+          set -o pipefail
+          zig build test-bench -j2 -Doptimize=safe --summary all 2>&1 | tee out/vlog-existing-validation/test-bench.log
+      - name: Build Fast benchmark without timing
+        if: matrix.optimize == 'safe'
+        run: |
+          set -o pipefail
+          zig build bench -j2 -Doptimize=fast --summary all 2>&1 | tee out/vlog-existing-validation/bench-fast.log
+      - name: Verify source remained unchanged
+        if: always()
+        run: |
+          sha256sum src/vlog/reader.zig > out/vlog-existing-validation/source-after.sha256
+          diff -u out/vlog-existing-validation/source-before.sha256 out/vlog-existing-validation/source-after.sha256
+          git diff --exit-code
+          git diff --check
+      - name: Retain validation evidence
+        if: always()
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        with:
+          name: vlog-existing-${{ matrix.runner }}-${{ matrix.optimize }}-${{ github.sha }}
+          path: out/vlog-existing-validation/
+          retention-days: 14
+          if-no-files-found: error

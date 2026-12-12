@@ -243,7 +243,7 @@ pub const Reader = struct {
         }
         // A sequential exception is local to this streak. Never globally enable
         // speculative admissions again after a low-reuse working set disables them.
-        if (disabled and !sequential) return .ineligible;
+        const admission_allowed = !disabled or sequential;
         const record_key = @import("../cache/block_cache.zig").Key{
             .file_id = self.file_id,
             .offset = offset,
@@ -281,6 +281,9 @@ pub const Reader = struct {
                 },
             }
         }
+        // Low reuse disables new pages only. Resident pages remain useful, and
+        // the combined miss already checked the record domain for the fallback.
+        if (!admission_allowed) return .fallback;
         _ = self.page_lookups.fetchAdd(1, .monotonic);
 
         // Read-ahead is best effort: a fault outside the requested record must
@@ -672,6 +675,9 @@ test "reader checked pages: private page records validate independently and trus
     try std.testing.expectEqual(.checked_page, std.meta.activeTag(cached));
     try std.testing.expectEqual(@as(usize, 1), cached.checked_page.testValidationChecks());
     cached.release();
+    // Disabling speculative admission must retain the already loaded page,
+    // including its per-record validation bitmap and request identity checks.
+    holder.data.page_disabled.store(true, .monotonic);
     for (0..2) |_| {
         _ = try holder.data.readValueTo(first.offset, "key", 5, .{ .buffer = &output }, &cache, 8192);
     }
@@ -723,6 +729,8 @@ test "reader checked pages: private page records validate independently and trus
         &cache,
         8192,
     ));
+    try std.testing.expect(holder.data.page_disabled.load(.monotonic));
+    try std.testing.expect(holder.data.page_hits.load(.monotonic) >= 3);
     // All success and error paths release their page pin before returning.
     cache.invalidateFile(110);
     try std.testing.expectEqual(@as(usize, 0), cache.stats().bytes);
@@ -837,6 +845,153 @@ test "reader verified cache: trusted hits skip CRC but raw records and pages rev
         8192,
     ));
     try std.testing.expect(!failing.has_induced_failure);
+}
+
+test "reader pages: disabled prefetch reuses raw pages without trusting their bytes" {
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const a = std.testing.allocator;
+    var faults: disk.TestFaults = .{};
+    const io = Io{ .backend = std.testing.io, .test_faults = &faults };
+    var writer = try @import("writer.zig").Writer.create(tmp.dir, io, 112, 1 << 20);
+    defer writer.close(io);
+    const payload: [4096]u8 = @splat(0x72);
+    for (0..17) |i| _ = try writer.append(io, i, 0, "key", &payload, null);
+    const holder = try Reader.open(a, tmp.dir, io, 112);
+    defer holder.release();
+    var cache = BlockCache.init(a, io, 1 << 20);
+    defer cache.deinit();
+    var page: [Reader.page_bytes]u8 = undefined;
+    try disk.preadAll(writer.file, io, &page, 0);
+    const page_key = @import("../cache/block_cache.zig").Key{
+        .file_id = 112,
+        .offset = Reader.page_namespace,
+    };
+    var held = try cache.insertCopy(page_key, &page);
+    held.release();
+    holder.data.page_disabled.store(true, .monotonic);
+    faults.read.arm(holder.data.file.handle, 0);
+    defer faults.read.disarm();
+    var output: [payload.len]u8 = undefined;
+    for (0..2) |_| {
+        try std.testing.expectEqualSlices(u8, &payload, try holder.data.readValueTo(
+            0,
+            "key",
+            payload.len,
+            .{ .buffer = &output },
+            &cache,
+            8192,
+        ));
+    }
+    try std.testing.expectEqual(@as(usize, 2), holder.data.validation_checks.load(.monotonic));
+    try std.testing.expectEqual(@as(usize, 0), faults.read.callCount());
+    var failing = std.testing.FailingAllocator.init(a, .{ .fail_index = 0 });
+    try std.testing.expectError(error.VLogCorrupted, holder.data.readValueTo(
+        0,
+        "bad",
+        payload.len,
+        .{ .allocator = failing.allocator() },
+        &cache,
+        8192,
+    ));
+    try std.testing.expectError(error.VLogCorrupted, holder.data.readValueTo(
+        0,
+        "key",
+        payload.len - 1,
+        .{ .allocator = failing.allocator() },
+        &cache,
+        8192,
+    ));
+    try std.testing.expect(!failing.has_induced_failure);
+    try std.testing.expectError(error.OutOfMemory, holder.data.readValueTo(
+        0,
+        "key",
+        payload.len,
+        .{ .allocator = failing.allocator() },
+        &cache,
+        8192,
+    ));
+    cache.invalidateFile(112);
+    try std.testing.expectEqual(@as(usize, 0), cache.stats().bytes);
+
+    // Raw insertion never inherits the private-page validation bitmap.
+    page[entry.header_len + 3] ^= 1;
+    held = try cache.insertCopy(page_key, &page);
+    held.release();
+    try std.testing.expectError(error.VLogCorrupted, holder.data.readValueTo(
+        0,
+        "key",
+        payload.len,
+        .{ .buffer = &output },
+        &cache,
+        8192,
+    ));
+    try std.testing.expect(holder.data.page_disabled.load(.monotonic));
+    try std.testing.expectEqual(@as(usize, 6), holder.data.page_hits.load(.monotonic));
+    try std.testing.expectEqual(@as(usize, 6), holder.data.page_lookups.load(.monotonic));
+    try std.testing.expectEqual(@as(usize, 0), faults.read.callCount());
+    cache.invalidateFile(112);
+    try std.testing.expectEqual(@as(usize, 0), cache.stats().bytes);
+}
+
+test "reader pages: disabled misses use one lookup and exact validated reads" {
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const a = std.testing.allocator;
+    var faults: disk.TestFaults = .{};
+    const io = Io{ .backend = std.testing.io, .test_faults = &faults };
+    var writer = try @import("writer.zig").Writer.create(tmp.dir, io, 113, 1 << 20);
+    defer writer.close(io);
+    const payload: [4096]u8 = @splat(0x73);
+    for (0..17) |i| _ = try writer.append(io, i, 0, "key", &payload, null);
+    const holder = try Reader.open(a, tmp.dir, io, 113);
+    defer holder.release();
+    holder.data.page_disabled.store(true, .monotonic);
+    var cache_failure = std.testing.FailingAllocator.init(a, .{ .fail_index = 0 });
+    var cache = BlockCache.init(cache_failure.allocator(), io, 1 << 20);
+    defer cache.deinit();
+    cache.enableProfiling(true);
+    var output: [payload.len]u8 = undefined;
+    faults.read.arm(holder.data.file.handle, 1);
+    defer faults.read.disarm();
+    try std.testing.expectEqualSlices(u8, &payload, try holder.data.readValueTo(
+        0,
+        "key",
+        payload.len,
+        .{ .buffer = &output },
+        &cache,
+        8192,
+    ));
+    try std.testing.expectEqual(@as(usize, 1), faults.read.callCount());
+    try std.testing.expectEqual(@as(u64, 1), cache.profiles().lookup.acquisitions);
+    try std.testing.expectEqual(@as(u64, 1), cache.stats().misses);
+    try std.testing.expectEqual(@as(usize, 0), cache.stats().bytes);
+    try std.testing.expect(cache_failure.has_induced_failure);
+    try std.testing.expectError(error.InputOutput, holder.data.readValueTo(
+        0,
+        "key",
+        payload.len,
+        .{ .buffer = &output },
+        &cache,
+        8192,
+    ));
+    faults.read.disarm();
+
+    try disk.pwriteAll(writer.file, io, "!", entry.header_len + 3);
+    var output_failure = std.testing.FailingAllocator.init(a, .{ .fail_index = 0 });
+    try std.testing.expectError(error.VLogCorrupted, holder.data.readValueTo(
+        0,
+        "key",
+        payload.len,
+        .{ .allocator = output_failure.allocator() },
+        &cache,
+        8192,
+    ));
+    try std.testing.expect(!output_failure.has_induced_failure);
+    try std.testing.expectEqual(@as(usize, 0), holder.data.page_lookups.load(.monotonic));
+    try std.testing.expectEqual(@as(usize, 0), holder.data.page_hits.load(.monotonic));
+    try std.testing.expect(holder.data.page_disabled.load(.monotonic));
+    try std.testing.expectEqual(@as(usize, 0), cache.stats().bytes);
 }
 
 test "reader pages: combined lookup prioritizes records and counts only page attempts" {
@@ -981,6 +1136,7 @@ test "reader pages: disabled low reuse permits only bounded contiguous streaks" 
     try std.testing.expect(holder.data.page_lookups.load(.monotonic) >= 1024 + 50);
     try std.testing.expect(holder.data.page_hits.load(.monotonic) >= 45);
     const after_sequential = holder.data.page_lookups.load(.monotonic);
+    const hits_after_sequential = holder.data.page_hits.load(.monotonic);
     for (0..64) |i| {
         _ = try holder.data.readValueTo(
             offsets[(i * 17) % 64],
@@ -991,7 +1147,14 @@ test "reader pages: disabled low reuse permits only bounded contiguous streaks" 
             8192,
         );
     }
-    try std.testing.expectEqual(after_sequential, holder.data.page_lookups.load(.monotonic));
+    // Random accesses can reuse resident pages without enabling new admissions.
+    const additional_hits = holder.data.page_hits.load(.monotonic) - hits_after_sequential;
+    try std.testing.expect(additional_hits > 0);
+    try std.testing.expectEqual(
+        after_sequential + additional_hits,
+        holder.data.page_lookups.load(.monotonic),
+    );
+    try std.testing.expect(holder.data.page_disabled.load(.monotonic));
 }
 
 test "reader pages: sequential exception retains validation and allocation failure fallback" {
