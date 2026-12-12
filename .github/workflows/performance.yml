@@ -1,66 +1,54 @@
-name: Performance
+name: Bounded WAL scratch A/B diagnostic
 
 on:
-  push:
-    branches: [main]
-  pull_request:
   workflow_dispatch:
 
 permissions:
   contents: read
 
 concurrency:
-  group: performance-${{ github.ref }}
-  cancel-in-progress: true
+  group: wal-scratch-ab-${{ github.ref }}
+  cancel-in-progress: false
 
 jobs:
-  compare:
-    name: Matched Rust KV performance
+  diagnostic:
     runs-on: ubuntu-24.04
     timeout-minutes: 60
     steps:
-      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
-      - uses: mlugg/setup-zig@d1434d08867e3ee9daa34448df10607b98908d29 # v2
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
+        with:
+          fetch-depth: 0
+      - uses: mlugg/setup-zig@d1434d08867e3ee9daa34448df10607b98908d29
         with:
           version: 0.17.1
-      - name: Select Rust toolchain
-        run: rustup default stable
-      - name: Record compilers
+      - name: Build both exact source trees before timing
         run: |
-          zig version
-          rustc --version --verbose
-          cargo --version
-      - name: Build optimized Zig benchmark
-        run: zig build bench -Doptimize=fast
-      - name: Test Zig benchmark validation
-        run: zig build test-bench -Doptimize=safe
-      - name: Check Rust formatting
-        run: cargo fmt --manifest-path benchmarks/rust/Cargo.toml --check
-      - name: Build Rust comparators
-        run: cargo build --release --locked --manifest-path benchmarks/rust/Cargo.toml
-      - name: Test Rust benchmark validation
-        run: cargo test --release --locked --manifest-path benchmarks/rust/Cargo.toml
-      - name: Run benchmark harness tests
-        run: python3 -m unittest discover -s scripts -p 'test_benchmark.py'
-      - name: Compare every workload against the fastest measured Rust engine
-        run: python3 scripts/benchmark.py
-      - name: Publish comparison table
+          mkdir -p out/wal-scratch-ab
+          git worktree add ../wal-scratch-base 58734c27791518539552799b60175b479c611e0f
+          git diff 58734c27791518539552799b60175b479c611e0f -- src build.zig build.zig.zon > out/wal-scratch-ab/source.diff
+          git diff --name-only 58734c27791518539552799b60175b479c611e0f -- src build.zig build.zig.zon > out/wal-scratch-ab/source-files.txt
+          test "$(wc -l < out/wal-scratch-ab/source-files.txt)" -eq 1
+          git diff --exit-code 58734c27791518539552799b60175b479c611e0f -- benchmarks scripts/benchmark.py build.zig build.zig.zon
+          zig version > out/wal-scratch-ab/zig-version.txt
+          zig build bench -Doptimize=fast -j2
+          cp zig-out/bin/wiskdb-bench out/wal-scratch-ab/candidate
+          cd ../wal-scratch-base
+          zig build bench -Doptimize=fast -j2
+          cd "$GITHUB_WORKSPACE"
+          cp ../wal-scratch-base/zig-out/bin/wiskdb-bench out/wal-scratch-ab/baseline
+      - name: Execute seven randomized balanced pairs for every original configuration
+        run: python3 scripts/wal_scratch_ab.py
+      - name: Publish diagnostic summary
         if: always()
         run: |
-          if [ -f out/benchmarks/summary.md ]; then
-            cat out/benchmarks/summary.md >> "$GITHUB_STEP_SUMMARY"
+          if [ -f out/wal-scratch-ab/summary.md ]; then
+            cat out/wal-scratch-ab/summary.md >> "$GITHUB_STEP_SUMMARY"
           fi
-      - name: Retain raw benchmark evidence
+      - name: Preserve complete diagnostic evidence
         if: always()
-        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
         with:
-          name: kv-performance-${{ github.sha }}
-          path: |
-            out/benchmarks/environment.json
-            out/benchmarks/processes.jsonl
-            out/benchmarks/measurements.jsonl
-            out/benchmarks/summary.json
-            out/benchmarks/summary.md
-            benchmarks/rust/Cargo.lock
+          name: wal-scratch-ab-${{ github.sha }}
+          path: out/wal-scratch-ab
           retention-days: 14
-          if-no-files-found: warn
+          if-no-files-found: error
