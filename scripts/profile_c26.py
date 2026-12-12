@@ -104,7 +104,7 @@ for durability, count in [("async", 65536), ("sync", 4096)]:
     for phase, window in windows.items():
         interval = window["start"] + "," + window["end"]
         run(label + "-" + phase + "-samples", [
-            "sudo", "-n", PERF, "script", "-f", "--ns", "--no-call-graph",
+            "sudo", "-n", PERF, "script", "-f", "--ns", "--hide-call-graph",
             "--time", interval, "-i", str(data), "-F", "time,ip,sym,dso,srcline"])
         common = ["sudo", "-n", PERF, "report", "-f", "--stdio", "--inline",
                   "--time", interval, "-i", str(data)]
