@@ -1550,7 +1550,8 @@ test "full-value WAL: rotation persists old files and protects real runtime poin
     try std.testing.expect(faults.sync.callCount() >= 1);
     faults.sync.disarm();
     try std.testing.expect(db.vlog.writer.file_id > old_id);
-    try std.testing.expect(db.vlog.writer.content_dirty);
+    // This batch exceeds the full-value limit, so its pointer WAL presyncs the new file.
+    try std.testing.expect(!db.vlog.writer.content_dirty);
     try std.testing.expect(db.vlog.replayableProtected(io, old_id, db.wal_id));
     try std.testing.expect(db.vlog.replayableProtected(io, db.vlog.writer.file_id, db.wal_id));
     for (ops) |op| {
