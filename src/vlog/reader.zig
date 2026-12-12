@@ -1073,8 +1073,6 @@ test "reader checked pages: private page records validate independently and trus
     try std.testing.expectEqual(@as(usize, 0), cache.stats().bytes);
 }
 
-
-
 test "reader adaptive pages: a scan cursor replaces same-offset pages across geometry" {
     const a = std.testing.allocator;
     const io = Io{ .backend = std.testing.io };
@@ -1095,7 +1093,13 @@ test "reader adaptive pages: a scan cursor replaces same-offset pages across geo
     var out: [5]u8 = undefined;
     for ([_]*Reader{ &large.data, &small.data, &large.data }) |source| {
         try std.testing.expectEqualStrings("value", try source.readScanValueTo(
-            pointer.offset, "key", 5, .{ .buffer = &out }, &cache, 8192, &cursor,
+            pointer.offset,
+            "key",
+            5,
+            .{ .buffer = &out },
+            &cache,
+            8192,
+            &cursor,
         ));
         try std.testing.expectEqual(source.checked_page_bytes, cursor.page_size);
     }
@@ -1164,25 +1168,55 @@ test "reader adaptive pages: both geometries validate identity corruption crossi
         var out: [16]u8 = undefined;
         for (0..2) |_| {
             try std.testing.expectEqualStrings("value", try holder.data.readScanValueTo(
-                good.offset, "key", 5, .{ .buffer = &out }, &cache, 8192, &cursor,
+                good.offset,
+                "key",
+                5,
+                .{ .buffer = &out },
+                &cache,
+                8192,
+                &cursor,
             ));
             try std.testing.expectEqual(size, cursor.page_size);
             try std.testing.expectError(error.VLogCorrupted, holder.data.readScanValueTo(
-                good.offset, "bad", 5, .{ .buffer = &out }, &cache, 8192, &cursor,
+                good.offset,
+                "bad",
+                5,
+                .{ .buffer = &out },
+                &cache,
+                8192,
+                &cursor,
             ));
             try std.testing.expect(cursor.page == null);
             try std.testing.expectError(error.VLogCorrupted, holder.data.readScanValueTo(
-                bad.offset, "bad", 6, .{ .buffer = &out }, &cache, 8192, &cursor,
+                bad.offset,
+                "bad",
+                6,
+                .{ .buffer = &out },
+                &cache,
+                8192,
+                &cursor,
             ));
         }
         try std.testing.expectEqualStrings("boundary", try holder.data.readScanValueTo(
-            crossing.offset, "cross", 8, .{ .buffer = &out }, &cache, 8192, &cursor,
+            crossing.offset,
+            "cross",
+            8,
+            .{ .buffer = &out },
+            &cache,
+            8192,
+            &cursor,
         ));
         try std.testing.expect(cursor.page == null);
         const snapshot = holder.data.read_ahead_extent;
         const tail = try writer.append(io, 6, 0, "end", "tail", null);
         try std.testing.expectEqualStrings("tail", try holder.data.readScanValueTo(
-            tail.offset, "end", 4, .{ .buffer = &out }, &cache, 8192, &cursor,
+            tail.offset,
+            "end",
+            4,
+            .{ .buffer = &out },
+            &cache,
+            8192,
+            &cursor,
         ));
         try std.testing.expectEqual(snapshot, holder.data.read_ahead_extent);
         cursor.clear();
@@ -1190,12 +1224,22 @@ test "reader adaptive pages: both geometries validate identity corruption crossi
         // A prefetch failure outside the requested record remains speculative.
         try writer.file.setLength(io.backend, good.offset + entry.entryTotal(3, 5));
         try std.testing.expectEqualStrings("value", try holder.data.readValueTo(
-            good.offset, "key", 5, .{ .buffer = &out }, &cache, 8192,
+            good.offset,
+            "key",
+            5,
+            .{ .buffer = &out },
+            &cache,
+            8192,
         ));
         cache.invalidateFile(802);
         try writer.file.setLength(io.backend, good.offset + entry.header_len + 3);
         try std.testing.expectError(error.VLogCorrupted, holder.data.readValueTo(
-            good.offset, "key", 5, .{ .buffer = &out }, &cache, 8192,
+            good.offset,
+            "key",
+            5,
+            .{ .buffer = &out },
+            &cache,
+            8192,
         ));
     }
 }

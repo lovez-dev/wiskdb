@@ -274,7 +274,11 @@ pub const Manager = struct {
         if (!gop.found_existing) {
             errdefer _ = self.readers.remove(file_id);
             gop.value_ptr.* = try reader.Reader.openWithCacheBudget(
-                self.allocator, self.dir, self.io, file_id, self.cache_budget,
+                self.allocator,
+                self.dir,
+                self.io,
+                file_id,
+                self.cache_budget,
             );
         }
         gop.value_ptr.*.acquire();

@@ -239,6 +239,25 @@ pub const VlogHandle = union(enum) {
     }
 };
 
+test "block cache adaptive pages: effective shared budget and exact per-shard allocation limit" {
+    const io = Io{ .backend = std.testing.io };
+    for ([_]usize{ 0, 1, 8319, 8320, 66560, 100001 }) |capacity| {
+        for ([_]usize{ 1, 2, 4, 16 }) |count| {
+            var cache = BlockCache.initSharded(std.testing.allocator, io, capacity, count);
+            defer cache.deinit();
+            try std.testing.expectEqual(capacity, cache.capacityBytes());
+        }
+    }
+    const key = Key{ .file_id = 1, .offset = vlog_page_namespace };
+    var below = BlockCache.init(std.testing.allocator, io, 8319);
+    defer below.deinit();
+    try std.testing.expect(!below.canStore(key, 8320));
+    var exact = BlockCache.init(std.testing.allocator, io, 8320);
+    defer exact.deinit();
+    try std.testing.expect(exact.canStore(key, 8320));
+    try std.testing.expect(!exact.canStore(key, 66560));
+}
+
 test "block cache checked pages: sizes isolate same offset and charge exact allocations" {
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
@@ -262,10 +281,16 @@ test "block cache checked pages: sizes isolate same offset and charge exact allo
     var out: [5]u8 = undefined;
     for (0..2) |_| {
         try std.testing.expectEqualStrings("first", try large.readValue(
-            0, "key", 5, .{ .buffer = &out },
+            0,
+            "key",
+            5,
+            .{ .buffer = &out },
         ));
         try std.testing.expectEqualStrings("other", try small.readValue(
-            0, "key", 5, .{ .buffer = &out },
+            0,
+            "key",
+            5,
+            .{ .buffer = &out },
         ));
     }
     try std.testing.expectEqual(@as(usize, 1), large.testValidationChecks());
@@ -277,7 +302,10 @@ test "block cache checked pages: sizes isolate same offset and charge exact allo
     }
     cache.invalidateFile(8);
     try std.testing.expectEqualStrings("first", try large.readValue(
-        0, "key", 5, .{ .buffer = &out },
+        0,
+        "key",
+        5,
+        .{ .buffer = &out },
     ));
 }
 
@@ -446,6 +474,105 @@ test "block cache checked pages: duplicate loads retain winner bitmap and shared
     raw.release();
     try std.testing.expectEqual(@as(usize, 3), cache.stats().bytes);
     try std.testing.expect(cache.acquireVlog(.{ .file_id = 9, .offset = 0 }, key) == null);
+}
+
+test "block cache small checked pages: recycle private allocation and reset all validation bits" {
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const io = Io{ .backend = std.testing.io };
+    const file = try tmp.dir.createFile(io.backend, "pages", .{ .read = true });
+    defer file.close(io.backend);
+    var page: [vlog_small_page_bytes]u8 = @splat(0);
+    _ = testVlogRecord(1, "old", "first", &page);
+    try disk.pwriteAll(file, io, &page, 0);
+    _ = testVlogRecord(2, "new", "other", &page);
+    try disk.pwriteAll(file, io, &page, vlog_small_page_bytes);
+    var cache = BlockCache.init(std.testing.allocator, io, (vlog_small_page_bytes + vlog_small_page_bytes / 64));
+    defer cache.deinit();
+    const old_key = Key{ .file_id = 1, .offset = vlog_page_namespace };
+    const new_key = Key{ .file_id = 1, .offset = vlog_page_namespace | vlog_small_page_bytes };
+    var first = try cache.loadVlogPageSized(old_key, file, io, vlog_small_page_bytes);
+    var output: [5]u8 = undefined;
+    _ = try first.readValue(0, "old", 5, .{ .buffer = &output });
+    const address = @intFromPtr(first.pinnedEntry().allocation.ptr);
+    @memset(first.pinnedEntry().allocation[vlog_small_page_bytes..], 0xff);
+    first.release();
+
+    var next = try cache.loadVlogPageSized(new_key, file, io, vlog_small_page_bytes);
+    try std.testing.expectEqual(address, @intFromPtr(next.pinnedEntry().allocation.ptr));
+    try std.testing.expectEqual(@as(usize, (vlog_small_page_bytes + vlog_small_page_bytes / 64)), cache.stats().bytes);
+    try std.testing.expectEqual(@as(u64, 1), cache.stats().evictions);
+    try std.testing.expect(cache.acquireVlogSized(.{ .file_id = 1, .offset = 0 }, old_key, vlog_small_page_bytes) == null);
+    for (next.pinnedEntry().allocation[vlog_small_page_bytes..]) |byte| {
+        try std.testing.expectEqual(@as(u8, 0), byte);
+    }
+    try std.testing.expectEqualStrings("other", try next.readValue(
+        0,
+        "new",
+        5,
+        .{ .buffer = &output },
+    ));
+    try std.testing.expectEqual(@as(usize, 1), next.testValidationChecks());
+    next.release();
+
+    // A corrupt record at the same start must not inherit the previous trust bit.
+    page[vlog_format.header_len + 3] ^= 1;
+    try disk.pwriteAll(file, io, &page, 2 * vlog_small_page_bytes);
+    var corrupt = try cache.loadVlogPageSized(.{
+        .file_id = 1,
+        .offset = vlog_page_namespace | (2 * vlog_small_page_bytes),
+    }, file, io, vlog_small_page_bytes);
+    defer corrupt.release();
+    try std.testing.expectEqual(address, @intFromPtr(corrupt.pinnedEntry().allocation.ptr));
+    try std.testing.expectError(error.VLogCorrupted, corrupt.readValue(
+        0,
+        "new",
+        5,
+        .{ .buffer = &output },
+    ));
+    try std.testing.expectEqual(@as(usize, 1), corrupt.testValidationChecks());
+}
+
+test "block cache small checked pages: recycled failures free actual owner and never publish" {
+    const CountingAllocator = @import("../util/counting_allocator.zig").CountingAllocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const io = Io{ .backend = std.testing.io };
+    const file = try tmp.dir.createFile(io.backend, "page", .{ .read = true });
+    defer file.close(io.backend);
+    var page: [vlog_small_page_bytes]u8 = @splat(0);
+    _ = testVlogRecord(1, "key", "value", &page);
+    try disk.pwriteAll(file, io, &page, 0);
+    for ([_]bool{ false, true }) |fail_entry_allocation| {
+        var owner = CountingAllocator{ .parent = std.testing.allocator };
+        var failing = std.testing.FailingAllocator.init(std.testing.allocator, .{});
+        var cache = BlockCache.init(failing.allocator(), io, (vlog_small_page_bytes + vlog_small_page_bytes / 64));
+        defer cache.deinit();
+        const allocation = try owner.allocator().alloc(u8, (vlog_small_page_bytes + vlog_small_page_bytes / 64));
+        @memcpy(allocation[0..vlog_small_page_bytes], &page);
+        @memset(allocation[vlog_small_page_bytes..], 0);
+        var first = try cache.shards[0].insertDomainOwned(.checkedPageSize(.{
+            .file_id = 1,
+            .offset = vlog_page_namespace,
+        }, vlog_small_page_bytes), .{
+            .data = allocation[0..vlog_small_page_bytes],
+            .allocation = allocation,
+            .allocator = owner.allocator(),
+        }, null);
+        first.release();
+        const next_key = Key{ .file_id = 2, .offset = vlog_page_namespace |
+            @as(u64, if (fail_entry_allocation) 0 else vlog_small_page_bytes) };
+        if (fail_entry_allocation) {
+            failing.fail_index = failing.alloc_index;
+            try std.testing.expectError(error.OutOfMemory, cache.loadVlogPageSized(next_key, file, io, vlog_small_page_bytes));
+            try std.testing.expect(failing.has_induced_failure);
+        } else {
+            try std.testing.expectError(error.UnexpectedEof, cache.loadVlogPageSized(next_key, file, io, vlog_small_page_bytes));
+        }
+        try std.testing.expectEqual(@as(usize, 0), owner.stats().allocated_bytes);
+        try std.testing.expectEqual(@as(usize, 0), cache.stats().bytes);
+        try std.testing.expect(cache.acquireVlogSized(.{ .file_id = 2, .offset = 0 }, next_key, vlog_small_page_bytes) == null);
+    }
 }
 
 test "block cache checked pages: recycle private allocation and reset all validation bits" {
