@@ -38,6 +38,9 @@ jobs:
           cp ../vlog16k-write-candidate/zig-out/bin/wiskdb-bench out/vlog16k-write-profile/candidate-wiskdb-bench
       - name: Profile full unchanged workload sequentially
         run: python3 scripts/vlog16k_write_profile.py
+      - name: Preserve evidence readability after failure
+        if: always()
+        run: sudo chmod -R a+rX out/vlog16k-write-profile
       - name: Retain raw evidence and exact binaries
         if: always()
         uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02

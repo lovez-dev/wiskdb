@@ -65,12 +65,13 @@ def verify_output(label):
         "fillseq", "readrandom", "readmissing", "scan100", "update", "delete", "writebatch"]
     assert all(row["elapsed_ns"] > 0 for row in rows)
     assert [row["operations"] for row in rows] == [65536, 65536, 65536, 128, 65536, 32768, 65536]
-    stamps = re.findall(r"PROFILE (update|writebatch) (start|end) (\d+)\.(\d+) PID (\d+)",
+    stamps = re.findall(r"PROFILE (update|writebatch) (start|end) (\d+)\.\+?(\d+) PID (\d+)",
                         (OUT / (label + ".stderr")).read_text())
     windows = {}
     for phase, boundary, sec, ns, pid in stamps:
         windows.setdefault(phase, {})[boundary] = f"{sec}.{ns.zfill(9)}"
         windows[phase]["pid"] = int(pid)
+    print(label, (OUT / (label + ".stderr")).read_text(), flush=True)
     assert len(stamps) == 4
     (OUT / (label + "-windows.json")).write_text(json.dumps(windows, indent=2) + "\n")
     return rows, windows
@@ -116,9 +117,9 @@ for number, name in enumerate(("baseline", "candidate", "candidate", "baseline")
     finally:
         stop.set()
         monitor.join()
+    run(label + "-access", ["sudo", "-n", "chmod", "a+r", str(data)])
     rows, windows = verify_output(label)
     results[label] = rows
-    run(label + "-access", ["sudo", "-n", "chmod", "a+r", str(data)])
     for phase, window in windows.items():
         interval = window["start"] + "," + window["end"]
         common = ["sudo", "-n", PERF, "report", "-f", "--stdio", "--inline", "--time", interval, "-i", str(data)]
