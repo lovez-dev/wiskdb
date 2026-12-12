@@ -302,7 +302,8 @@ fn scanCaptured(view: *View, db: *Db, options: ScanOptions) ![]ScanItem {
             if (selected == null or order == (if (options.reverse)
                 std.math.Order.gt
             else
-                std.math.Order.lt)) {
+                std.math.Order.lt))
+            {
                 selected = i;
             }
         }
