@@ -46,6 +46,13 @@ pub const OwnedBytes = struct {
     allocator: std.mem.Allocator,
 };
 
+// A detached page is private again: no map entry or pin can observe its bytes.
+// Preserve the complete allocation and its original allocator across replacement.
+const DetachedPage = struct {
+    entry: *Entry,
+    owned: OwnedBytes,
+};
+
 const Entry = struct {
     key: MapKey,
     verified_header: ?vlog_format.Header = null,
@@ -388,6 +395,234 @@ test "block cache checked pages: duplicate loads retain winner bitmap and shared
     try std.testing.expect(cache.acquireVlog(.{ .file_id = 9, .offset = 0 }, key) == null);
 }
 
+test "block cache checked pages: recycle private allocation and reset all validation bits" {
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const io = Io{ .backend = std.testing.io };
+    const file = try tmp.dir.createFile(io.backend, "pages", .{ .read = true });
+    defer file.close(io.backend);
+    var page: [vlog_page_bytes]u8 = @splat(0);
+    _ = testVlogRecord(1, "old", "first", &page);
+    try disk.pwriteAll(file, io, &page, 0);
+    _ = testVlogRecord(2, "new", "other", &page);
+    try disk.pwriteAll(file, io, &page, vlog_page_bytes);
+    var cache = BlockCache.init(std.testing.allocator, io, vlog_page_allocation_bytes);
+    defer cache.deinit();
+    const old_key = Key{ .file_id = 1, .offset = vlog_page_namespace };
+    const new_key = Key{ .file_id = 1, .offset = vlog_page_namespace | vlog_page_bytes };
+    var first = try cache.loadVlogPage(old_key, file, io);
+    var output: [5]u8 = undefined;
+    _ = try first.readValue(0, "old", 5, .{ .buffer = &output });
+    const address = @intFromPtr(first.pinnedEntry().allocation.ptr);
+    @memset(first.pinnedEntry().allocation[vlog_page_bytes..], 0xff);
+    first.release();
+
+    var next = try cache.loadVlogPage(new_key, file, io);
+    try std.testing.expectEqual(address, @intFromPtr(next.pinnedEntry().allocation.ptr));
+    try std.testing.expectEqual(@as(usize, vlog_page_allocation_bytes), cache.stats().bytes);
+    try std.testing.expectEqual(@as(u64, 1), cache.stats().evictions);
+    try std.testing.expect(cache.acquireVlog(.{ .file_id = 1, .offset = 0 }, old_key) == null);
+    for (next.pinnedEntry().allocation[vlog_page_bytes..]) |byte| {
+        try std.testing.expectEqual(@as(u8, 0), byte);
+    }
+    try std.testing.expectEqualStrings("other", try next.readValue(
+        0,
+        "new",
+        5,
+        .{ .buffer = &output },
+    ));
+    try std.testing.expectEqual(@as(usize, 1), next.testValidationChecks());
+    next.release();
+
+    // A corrupt record at the same start must not inherit the previous trust bit.
+    page[vlog_format.header_len + 3] ^= 1;
+    try disk.pwriteAll(file, io, &page, 2 * vlog_page_bytes);
+    var corrupt = try cache.loadVlogPage(.{
+        .file_id = 1,
+        .offset = vlog_page_namespace | (2 * vlog_page_bytes),
+    }, file, io);
+    defer corrupt.release();
+    try std.testing.expectEqual(address, @intFromPtr(corrupt.pinnedEntry().allocation.ptr));
+    try std.testing.expectError(error.VLogCorrupted, corrupt.readValue(
+        0,
+        "new",
+        5,
+        .{ .buffer = &output },
+    ));
+    try std.testing.expectEqual(@as(usize, 1), corrupt.testValidationChecks());
+}
+
+test "block cache checked pages: pinned pages and other domains cannot be recycled" {
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const io = Io{ .backend = std.testing.io };
+    const file = try tmp.dir.createFile(io.backend, "pages", .{ .read = true });
+    defer file.close(io.backend);
+    var page: [vlog_page_bytes]u8 = @splat(0);
+    _ = testVlogRecord(1, "key", "value", &page);
+    try disk.pwriteAll(file, io, &page, 0);
+    try disk.pwriteAll(file, io, &page, vlog_page_bytes);
+    var cache = BlockCache.init(std.testing.allocator, io, vlog_page_allocation_bytes);
+    defer cache.deinit();
+    const key = Key{ .file_id = 1, .offset = vlog_page_namespace };
+    var held = try cache.loadVlogPage(key, file, io);
+    defer held.release();
+    const address = held.pinnedEntry().allocation.ptr;
+    var other = try cache.loadVlogPage(.{
+        .file_id = 1,
+        .offset = vlog_page_namespace | vlog_page_bytes,
+    }, file, io);
+    try std.testing.expect(address != other.pinnedEntry().allocation.ptr);
+    try std.testing.expectEqual(@as(usize, 2 * vlog_page_allocation_bytes), cache.stats().bytes);
+    var output: [5]u8 = undefined;
+    try std.testing.expectEqualStrings("value", try held.readValue(
+        0,
+        "key",
+        5,
+        .{ .buffer = &output },
+    ));
+    other.release();
+    cache.invalidateFile(1);
+    try std.testing.expectEqual(@as(usize, vlog_page_allocation_bytes), cache.stats().bytes);
+
+    const shard = &cache.shards[0];
+    shard.capacity = 3 * vlog_page_allocation_bytes;
+    const raw_bytes = try std.testing.allocator.alloc(u8, vlog_page_allocation_bytes);
+    @memset(raw_bytes, 0);
+    var raw = try cache.insertOwned(.{ .file_id = 2, .offset = 0 }, .{
+        .data = raw_bytes,
+        .allocation = raw_bytes,
+        .allocator = std.testing.allocator,
+    });
+    raw.release();
+    var storage: [128]u8 = undefined;
+    const record = testVlogRecord(2, "key", "value", &storage);
+    var verified = try cache.insertVerifiedVlogCopy(.{ .file_id = 3, .offset = 0 }, record);
+    verified.release();
+    shard.mutex.lockUncancelable(io);
+    const detached = shard.takeReusableCheckedPageLocked();
+    shard.mutex.unlock(io);
+    try std.testing.expect(detached == null);
+}
+
+test "block cache checked pages: recycled failures free actual owner and never publish" {
+    const CountingAllocator = @import("../util/counting_allocator.zig").CountingAllocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const io = Io{ .backend = std.testing.io };
+    const file = try tmp.dir.createFile(io.backend, "page", .{ .read = true });
+    defer file.close(io.backend);
+    var page: [vlog_page_bytes]u8 = @splat(0);
+    _ = testVlogRecord(1, "key", "value", &page);
+    try disk.pwriteAll(file, io, &page, 0);
+    for ([_]bool{ false, true }) |fail_entry_allocation| {
+        var owner = CountingAllocator{ .parent = std.testing.allocator };
+        var failing = std.testing.FailingAllocator.init(std.testing.allocator, .{});
+        var cache = BlockCache.init(failing.allocator(), io, vlog_page_allocation_bytes);
+        defer cache.deinit();
+        const allocation = try owner.allocator().alloc(u8, vlog_page_allocation_bytes);
+        @memcpy(allocation[0..vlog_page_bytes], &page);
+        @memset(allocation[vlog_page_bytes..], 0);
+        var first = try cache.shards[0].insertDomainOwned(.checkedPage(.{
+            .file_id = 1,
+            .offset = vlog_page_namespace,
+        }), .{
+            .data = allocation[0..vlog_page_bytes],
+            .allocation = allocation,
+            .allocator = owner.allocator(),
+        }, null);
+        first.release();
+        const next_key = Key{ .file_id = 2, .offset = vlog_page_namespace |
+            @as(u64, if (fail_entry_allocation) 0 else vlog_page_bytes) };
+        if (fail_entry_allocation) {
+            failing.fail_index = failing.alloc_index;
+            try std.testing.expectError(error.OutOfMemory, cache.loadVlogPage(next_key, file, io));
+            try std.testing.expect(failing.has_induced_failure);
+        } else {
+            try std.testing.expectError(error.UnexpectedEof, cache.loadVlogPage(next_key, file, io));
+        }
+        try std.testing.expectEqual(@as(usize, 0), owner.stats().allocated_bytes);
+        try std.testing.expectEqual(@as(usize, 0), cache.stats().bytes);
+        try std.testing.expect(cache.acquireVlog(.{ .file_id = 2, .offset = 0 }, next_key) == null);
+    }
+}
+
+test "block cache checked pages: failed reads after recycling leave no published page" {
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const io = Io{ .backend = std.testing.io };
+    const file = try tmp.dir.createFile(io.backend, "page", .{ .read = true });
+    defer file.close(io.backend);
+    const write_only = try tmp.dir.createFile(io.backend, "unreadable", .{});
+    defer write_only.close(io.backend);
+    var page: [vlog_page_bytes]u8 = @splat(0);
+    _ = testVlogRecord(1, "key", "value", &page);
+    try disk.pwriteAll(file, io, &page, 0);
+    var cache = BlockCache.init(std.testing.allocator, io, vlog_page_allocation_bytes);
+    defer cache.deinit();
+    var held = try cache.loadVlogPage(.{
+        .file_id = 1,
+        .offset = vlog_page_namespace,
+    }, file, io);
+    held.release();
+    const next = Key{ .file_id = 2, .offset = vlog_page_namespace };
+    if (cache.loadVlogPage(next, write_only, io)) |loaded| {
+        var unexpected = loaded;
+        unexpected.release();
+        return error.TestUnexpectedResult;
+    } else |err| {
+        try std.testing.expect(err != error.UnexpectedEof);
+    }
+    try std.testing.expectEqual(@as(usize, 0), cache.stats().bytes);
+    try std.testing.expectEqual(@as(u64, 1), cache.stats().evictions);
+    try std.testing.expect(cache.acquireVlog(.{ .file_id = 2, .offset = 0 }, next) == null);
+}
+
+test "block cache checked pages: recycled duplicate loser preserves winner bits and owner" {
+    const CountingAllocator = @import("../util/counting_allocator.zig").CountingAllocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const io = Io{ .backend = std.testing.io };
+    const file = try tmp.dir.createFile(io.backend, "page", .{ .read = true });
+    defer file.close(io.backend);
+    var page: [vlog_page_bytes]u8 = @splat(0);
+    _ = testVlogRecord(1, "key", "value", &page);
+    try disk.pwriteAll(file, io, &page, 0);
+    var owner = CountingAllocator{ .parent = std.testing.allocator };
+    var cache = BlockCache.init(std.testing.allocator, io, 2 * vlog_page_allocation_bytes);
+    defer cache.deinit();
+    const key = Key{ .file_id = 1, .offset = vlog_page_namespace };
+    var winner = try cache.loadVlogPage(key, file, io);
+    defer winner.release();
+    var output: [5]u8 = undefined;
+    _ = try winner.readValue(0, "key", 5, .{ .buffer = &output });
+    const allocation = try owner.allocator().alloc(u8, vlog_page_allocation_bytes);
+    @memcpy(allocation[0..vlog_page_bytes], &page);
+    @memset(allocation[vlog_page_bytes..], 0);
+    const shard = &cache.shards[0];
+    var candidate = try shard.insertDomainOwned(.checkedPage(.{
+        .file_id = 2,
+        .offset = vlog_page_namespace,
+    }), .{
+        .data = allocation[0..vlog_page_bytes],
+        .allocation = allocation,
+        .allocator = owner.allocator(),
+    }, null);
+    candidate.release();
+    shard.mutex.lockUncancelable(io);
+    const detached = shard.takeReusableCheckedPageLocked().?;
+    shard.mutex.unlock(io);
+    shard.allocator.destroy(detached.entry);
+    // Simulate a competing publication after detachment but before insertion.
+    var duplicate = try shard.insertDomainOwned(.checkedPage(key), detached.owned, null);
+    defer duplicate.release();
+    try std.testing.expectEqual(winner.pinnedEntry(), duplicate.entry);
+    try std.testing.expectEqual(@as(usize, 0), owner.stats().allocated_bytes);
+    try std.testing.expectEqual(@as(usize, vlog_page_allocation_bytes), cache.stats().bytes);
+    _ = try winner.readValue(0, "key", 5, .{ .buffer = &output });
+    try std.testing.expectEqual(@as(usize, 1), winner.testValidationChecks());
+}
+
 test "block cache checked pages: admission validates namespace and frees failed private reads" {
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
@@ -445,7 +680,10 @@ test "block cache checked pages: concurrent validation pins survive eviction and
             while (!self.start.load(.acquire)) std.atomic.spinLoopHint();
             for (0..64) |i| {
                 var held = try self.cache.loadVlogPage(
-                    .{ .file_id = 9, .offset = vlog_page_namespace },
+                    .{
+                        .file_id = 9,
+                        .offset = vlog_page_namespace | @as(u64, (i % 2) * vlog_page_bytes),
+                    },
                     self.file,
                     self.io,
                 );
@@ -485,6 +723,7 @@ test "block cache checked pages: concurrent validation pins survive eviction and
     _ = testVlogRecord(1, "key", "value", &page);
     _ = testVlogRecord(2, "two", "other", page[48..]);
     try disk.pwriteAll(file, io, &page, 0);
+    try disk.pwriteAll(file, io, &page, vlog_page_bytes);
     var cache = BlockCache.init(std.testing.allocator, io, vlog_page_allocation_bytes);
     defer cache.deinit();
     var start = std.atomic.Value(bool).init(false);
@@ -918,6 +1157,35 @@ pub const Shard = struct {
         return .{ .cache = self, .entry = candidate };
     }
 
+    // Caller holds the shard mutex. New pins cannot race detachment; acquire
+    // observes the final release before the allocation becomes private again.
+    fn takeReusableCheckedPageLocked(self: *Shard) ?DetachedPage {
+        var node = self.lru.last;
+        while (node) |current| {
+            node = current.prev;
+            const entry: *Entry = @fieldParentPtr("lru", current);
+            if (entry.key.domain != .checked_vlog_page or
+                entry.allocation.len != vlog_page_allocation_bytes or
+                entry.refs.load(.acquire) != 0)
+            {
+                continue;
+            }
+            self.removeIndexLocked(entry.key);
+            self.lru.remove(current);
+            self.used -= entry.allocation.len;
+            self.evictions += 1;
+            return .{
+                .entry = entry,
+                .owned = .{
+                    .data = entry.data,
+                    .allocation = entry.allocation,
+                    .allocator = entry.data_allocator,
+                },
+            };
+        }
+        return null;
+    }
+
     fn evictLocked(self: *Shard, retired: *std.DoublyLinkedList) void {
         while (self.used > self.capacity) {
             var node = self.lru.last orelse break;
@@ -1258,18 +1526,39 @@ pub const BlockCache = struct {
             return error.VLogCorrupted;
         }
         const shard = &self.shards[self.shardIndex(key)];
-        const allocation = try shard.allocator.alloc(u8, vlog_page_allocation_bytes);
+        var detached: ?DetachedPage = null;
+        {
+            var guard = shard.insert_profile.lock(&shard.mutex, shard.io);
+            defer guard.unlock();
+            const needs_room = shard.used > shard.capacity or
+                vlog_page_allocation_bytes > shard.capacity - shard.used;
+            if (needs_room and !shard.map.contains(.checkedPage(key))) {
+                detached = shard.takeReusableCheckedPageLocked();
+            }
+        }
+        // Entry destruction, file I/O, and allocation cleanup must stay outside
+        // the mutex. A recycled allocation keeps its actual backing allocator.
+        const owned: OwnedBytes = if (detached) |page| recycled: {
+            shard.allocator.destroy(page.entry);
+            break :recycled page.owned;
+        } else fresh: {
+            const allocation = try shard.allocator.alloc(u8, vlog_page_allocation_bytes);
+            break :fresh .{
+                .data = allocation[0..vlog_page_bytes],
+                .allocation = allocation,
+                .allocator = shard.allocator,
+            };
+        };
         var transferred = false;
-        defer if (!transferred) shard.allocator.free(allocation);
-        const page = allocation[0..vlog_page_bytes];
-        const got = try file.readPositionalAll(io.backend, page, offset);
-        if (got != page.len) return error.UnexpectedEof;
-        @memset(allocation[vlog_page_bytes..], 0);
+        defer if (!transferred) owned.allocator.free(owned.allocation);
+        const got = try file.readPositionalAll(io.backend, owned.data, offset);
+        if (got != owned.data.len) return error.UnexpectedEof;
+        @memset(owned.allocation[vlog_page_bytes..], 0);
         transferred = true; // insertDomainOwned consumes both winners and losers.
         return .fromHandle(try shard.insertDomainOwned(.checkedPage(key), .{
-            .data = page,
-            .allocation = allocation,
-            .allocator = shard.allocator,
+            .data = owned.data,
+            .allocation = owned.allocation,
+            .allocator = owned.allocator,
         }, null));
     }
 
