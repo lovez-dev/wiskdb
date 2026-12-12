@@ -655,7 +655,7 @@ test "writer: small append paths preserve exact bytes and borrow POSIX payloads"
             defer std.testing.allocator.free(actual);
             try disk.preadAll(wal.file, io, actual, 0);
             try std.testing.expectEqualSlices(u8, expected, actual);
-            const replay_buffer = try std.testing.allocator.alloc(u8, len);
+            const replay_buffer = try std.testing.allocator.alloc(u8, @max(len, 8));
             defer std.testing.allocator.free(replay_buffer);
             var replay = @import("reader.zig").Replay.init(wal.file, replay_buffer);
             try std.testing.expectEqualSlices(u8, payload, (try replay.next(io)).?.batch);
@@ -692,7 +692,7 @@ test "writer: small append partial errors and cancellation retain rollback bound
                 var vtable: std.Io.VTable = undefined;
                 const probe_io = probe.io(&vtable, null);
                 const result = if (synced)
-                    wal.appendWithSynced(probe_io, failed_payload, 2)
+                    wal.appendWithSynced(probe_io, failed_payload, 0x1020304050607080)
                 else
                     wal.append(probe_io, .full, failed_payload);
                 if (cancel) {
