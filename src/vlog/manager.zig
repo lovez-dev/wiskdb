@@ -29,6 +29,61 @@ pub const Manager = struct {
     /// and the janitor purges those rows lazily.
     replayable: std.AutoHashMap(u64, u64),
     refs_mutex: Io.Mutex = Io.Mutex.init,
+    // Test-only observation of the retirement-gated acquisition path.
+    reader_acquisitions: if (@import("builtin").is_test) std.atomic.Value(usize) else void =
+        if (@import("builtin").is_test) .init(0) else {},
+
+    /// A stack-local lease for one synchronous scan. Do not copy after first
+    /// use, share between threads, or retain beyond the captured scan View.
+    /// Deinitialize before releasing that View (and before closing Manager).
+    /// The View's active-read epoch protects old targets between file switches;
+    /// this holder additionally prevents retirement of the currently read file.
+    pub const ScanReadContext = struct {
+        manager: *Manager,
+        holder: ?*reader.Reader.Holder = null,
+
+        pub fn deinit(self: *ScanReadContext) void {
+            if (self.holder) |holder| {
+                holder.release();
+            }
+            self.* = undefined;
+        }
+
+        pub fn readValueTo(
+            self: *ScanReadContext,
+            file_id: u64,
+            offset: u64,
+            expected_key: []const u8,
+            value_len: usize,
+            target: @import("../util/read_target.zig").Target,
+            cache: ?*@import("../cache/block_cache.zig").BlockCache,
+            max_record_bytes: usize,
+        ) ![]const u8 {
+            if (self.holder) |holder| {
+                if (holder.data.file_id != file_id) {
+                    holder.release();
+                    self.holder = null;
+                }
+            }
+            if (self.holder == null) {
+                self.holder = self.manager.acquireReader(file_id) catch |err| switch (err) {
+                    error.FileNotFound => return error.VLogCorrupted,
+                    else => return err,
+                };
+            }
+            // An acquired lease survives markClosing/retire; retire returns
+            // FileBusy until this context releases it. Re-entry after a switch
+            // always passes the closing gate again.
+            return self.holder.?.data.readValueTo(
+                offset,
+                expected_key,
+                value_len,
+                target,
+                cache,
+                max_record_bytes,
+            );
+        }
+    };
 
     pub fn open(
         allocator: std.mem.Allocator,
@@ -202,6 +257,9 @@ pub const Manager = struct {
     fn acquireReader(self: *Manager, file_id: u64) !*reader.Reader.Holder {
         self.readers_mutex.lockUncancelable(self.io);
         defer self.readers_mutex.unlock(self.io);
+        if (@import("builtin").is_test) {
+            _ = self.reader_acquisitions.fetchAdd(1, .monotonic);
+        }
         if (self.closing.contains(file_id)) {
             return error.FileClosing;
         }
@@ -616,4 +674,169 @@ test "manager preflight: missing referenced files are corruption and retirement 
 
     try m.markClosing(100);
     try std.testing.expectError(error.FileClosing, m.validateReadAt(io, 100, 0, 3, 5));
+}
+
+test "manager scan: one lease reuses acquisition and switches A to B to A" {
+    const a = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const io = Io{ .backend = std.testing.io };
+    var m = try Manager.open(a, tmp.dir, io, 1, min_file_size);
+    defer m.close(io);
+    const first = try m.append(io, 1, 0, "key", "first", null);
+    const second = try m.append(io, 2, 0, "key", "other", null);
+    var other = try writer.Writer.create(tmp.dir, io, 99, min_file_size);
+    defer other.close(io);
+    const third = try other.append(io, 3, 0, "key", "third", null);
+
+    var context = Manager.ScanReadContext{ .manager = &m };
+    {
+        defer context.deinit();
+        var output: [5]u8 = undefined;
+        for ([_]writer.Pointer{ first, second, third, first }, 0..) |p, i| {
+            const value = try context.readValueTo(
+                p.file_id,
+                p.offset,
+                "key",
+                5,
+                .{ .buffer = &output },
+                null,
+                8192,
+            );
+            const expected = [_][]const u8{ "first", "other", "third", "first" };
+            try std.testing.expectEqualStrings(expected[i], value);
+            const acquisitions = [_]usize{ 1, 1, 2, 3 };
+            try std.testing.expectEqual(acquisitions[i], m.reader_acquisitions.load(.monotonic));
+            // Exactly one scan pin, including when switching back to a cached Reader.
+            try std.testing.expectEqual(@as(u32, 2), context.holder.?.refCount());
+        }
+        try std.testing.expectEqual(@as(u32, 1), m.readers.get(third.file_id).?.refCount());
+    }
+    m.evictReader(first.file_id);
+    m.evictReader(third.file_id);
+    try std.testing.expect(!m.hasReader(first.file_id));
+    try std.testing.expect(!m.hasReader(third.file_id));
+}
+
+test "manager scan: closing gates new leases while retirement waits for an in-flight lease" {
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const io = Io{ .backend = std.testing.io };
+    var m = try Manager.open(std.testing.allocator, tmp.dir, io, 1, min_file_size);
+    defer m.close(io);
+    const p = try m.append(io, 1, 0, "key", "value", null);
+    try m.markClosing(99);
+    var output: [5]u8 = undefined;
+    var context = Manager.ScanReadContext{ .manager = &m };
+    defer context.deinit();
+
+    try std.testing.expectError(error.FileClosing, context.readValueTo(
+        99,
+        0,
+        "key",
+        5,
+        .{ .buffer = &output },
+        null,
+        8192,
+    ));
+    try std.testing.expect(context.holder == null);
+    _ = try context.readValueTo(
+        p.file_id,
+        p.offset,
+        "key",
+        5,
+        .{ .buffer = &output },
+        null,
+        8192,
+    );
+    try std.testing.expectError(error.FileBusy, m.retire(p.file_id));
+    try std.testing.expectEqualStrings("value", try context.readValueTo(
+        p.file_id,
+        p.offset,
+        "key",
+        5,
+        .{ .buffer = &output },
+        null,
+        8192,
+    ));
+    // Even a failed switch releases the previous lease before acquisition.
+    try std.testing.expectError(error.FileClosing, context.readValueTo(
+        99,
+        0,
+        "key",
+        5,
+        .{ .buffer = &output },
+        null,
+        8192,
+    ));
+    try std.testing.expect(context.holder == null);
+    try m.retire(p.file_id);
+    try std.testing.expect(!m.hasReader(p.file_id));
+    try std.testing.expectError(error.FileClosing, context.readValueTo(
+        p.file_id,
+        p.offset,
+        "key",
+        5,
+        .{ .buffer = &output },
+        null,
+        8192,
+    ));
+    try std.testing.expectError(error.VLogCorrupted, context.readValueTo(
+        100,
+        0,
+        "key",
+        5,
+        .{ .buffer = &output },
+        null,
+        8192,
+    ));
+    try std.testing.expect(context.holder == null);
+}
+
+test "manager scan: read errors retain only the scoped lease and deinit releases it" {
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var faults: disk.TestFaults = .{};
+    const io = Io{ .backend = std.testing.io, .test_faults = &faults };
+    var m = try Manager.open(std.testing.allocator, tmp.dir, io, 1, min_file_size);
+    defer m.close(io);
+    const p = try m.append(io, 1, 0, "key", "value", null);
+    var context = Manager.ScanReadContext{ .manager = &m };
+    {
+        defer context.deinit();
+        var output: [5]u8 = undefined;
+        try std.testing.expectError(error.VLogCorrupted, context.readValueTo(
+            p.file_id,
+            p.offset,
+            "bad",
+            5,
+            .{ .buffer = &output },
+            null,
+            8192,
+        ));
+        try std.testing.expectError(error.OutOfMemory, context.readValueTo(
+            p.file_id,
+            p.offset,
+            "key",
+            5,
+            .{ .allocator = std.testing.failing_allocator },
+            null,
+            8192,
+        ));
+        faults.read.arm(null, 0);
+        defer faults.read.disarm();
+        try std.testing.expectError(error.InputOutput, context.readValueTo(
+            p.file_id,
+            p.offset,
+            "key",
+            5,
+            .{ .buffer = &output },
+            null,
+            8192,
+        ));
+        try std.testing.expectEqual(@as(usize, 1), m.reader_acquisitions.load(.monotonic));
+        try std.testing.expectError(error.FileBusy, m.retire(p.file_id));
+    }
+    try m.retire(p.file_id);
+    try std.testing.expect(!m.hasReader(p.file_id));
 }

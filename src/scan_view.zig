@@ -8,6 +8,8 @@ const MemTable = @import("memtable/memtable.zig").MemTable;
 const ik = @import("util/internal_key.zig");
 const tr = @import("sstable/table_reader.zig");
 const PointView = @import("read.zig").View;
+const Manager = @import("vlog/manager.zig").Manager;
+const internal_value = @import("util/internal_value.zig");
 
 pub const View = struct {
     pin: PointView,
@@ -167,6 +169,10 @@ fn scanCaptured(view: *View, db: *Db, options: ScanOptions) ![]ScanItem {
             }
         }
     }
+    // This stack owner is destroyed before scanCaptured returns to its View
+    // owner. GC cannot sweep old targets while the View's active_reads is held.
+    var vlog_reads = Manager.ScanReadContext{ .manager = &db.vlog };
+    defer vlog_reads.deinit();
     const version = view.pin.version.?.data.vs;
     var capacity: usize = view.tables.len;
     for (version.by_level.values()) |files| {
@@ -330,7 +336,23 @@ fn scanCaptured(view: *View, db: *Db, options: ScanOptions) ![]ScanItem {
         if (have_best and !best_deleted) {
             const key = try db.allocator.dupe(u8, user);
             errdefer db.allocator.free(key);
-            const value = try db.valueFromIvAlloc(winner, user, db.allocator);
+            const stored = internal_value.View.decode(winner) catch return error.VLogCorrupted;
+            const value = if (stored.header.isInline())
+                try db.allocator.dupe(u8, stored.inline_bytes)
+            else value: {
+                if (stored.header.file_id == 0) {
+                    return error.VLogCorrupted;
+                }
+                break :value try vlog_reads.readValueTo(
+                    stored.header.file_id,
+                    stored.header.offset,
+                    user,
+                    stored.header.value_len,
+                    .{ .allocator = db.allocator },
+                    &db.tables.block_cache,
+                    db.options.vlog_cache_max_record_size,
+                );
+            };
             errdefer db.allocator.free(value);
             try out.append(db.allocator, .{ .key = key, .value = value });
             if (options.limit != 0 and out.items.len >= options.limit) {
@@ -708,4 +730,153 @@ test "scan scratch: temporary allocations stay constant across short and oversiz
             try std.testing.expect(allocation_counts[1] <= 3);
         }
     }
+}
+
+test "scan leases: same-file reuse releases pins on limit, read error and result OOM" {
+    const a = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{ .iterate = true });
+    defer tmp.cleanup();
+    var faults: @import("io/io.zig").TestFaults = .{};
+    const io = Io{ .backend = std.testing.io, .test_faults = &faults };
+    var db = try Db.open(a, io, tmp.dir, .{
+        .durability = .async,
+        .automatic_gc = false,
+        .value_threshold = 0,
+        .block_cache_size = 0,
+    });
+    defer db.deinit();
+    try db.put("a", "first");
+    try db.put("b", "other");
+    try db.put("c", "third");
+    const file_id = db.vlog.writer.file_id;
+
+    for ([_]usize{ 1, 0 }) |limit| {
+        const before = db.vlog.reader_acquisitions.load(.monotonic);
+        const rows = try db.scanWithOptions(.{ .limit = limit });
+        defer db.freeScan(rows);
+        try std.testing.expectEqual(@as(usize, if (limit == 0) 3 else 1), rows.len);
+        try std.testing.expectEqualStrings("first", rows[0].value);
+        try std.testing.expectEqual(before + 1, db.vlog.reader_acquisitions.load(.monotonic));
+        db.vlog.evictReader(file_id);
+        try std.testing.expect(!db.vlog.hasReader(file_id));
+        try std.testing.expectEqual(@as(usize, 0), db.active_reads.load(.acquire));
+    }
+
+    // One row has been returned internally when the next record read fails.
+    faults.read.arm(null, 1);
+    try std.testing.expectError(error.InputOutput, db.scan(null, null));
+    faults.read.disarm();
+    db.vlog.evictReader(file_id);
+    try std.testing.expect(!db.vlog.hasReader(file_id));
+    try std.testing.expectEqual(@as(usize, 0), db.active_reads.load(.acquire));
+
+    // Exercise allocation failures both before and after obtaining the lease,
+    // including value allocation and growth of the owned result array.
+    for (0..9) |fail_index| {
+        var failing = std.testing.FailingAllocator.init(a, .{ .fail_index = fail_index });
+        db.allocator = failing.allocator();
+        defer db.allocator = a;
+        if (db.scan(null, null)) |rows| {
+            try std.testing.expectEqual(@as(usize, 3), rows.len);
+            db.freeScan(rows);
+        } else |err| {
+            try std.testing.expectEqual(error.OutOfMemory, err);
+            try std.testing.expect(failing.has_induced_failure);
+        }
+        db.allocator = a;
+        try std.testing.expectEqual(failing.allocated_bytes, failing.freed_bytes);
+        db.vlog.evictReader(file_id);
+        try std.testing.expect(!db.vlog.hasReader(file_id));
+        try std.testing.expectEqual(@as(usize, 0), db.active_reads.load(.acquire));
+    }
+}
+
+test "scan leases: alternating VLog files reacquire and release in both directions" {
+    var tmp = std.testing.tmpDir(.{ .iterate = true });
+    defer tmp.cleanup();
+    const io = Io{ .backend = std.testing.io };
+    var db = try Db.open(std.testing.allocator, io, tmp.dir, .{
+        .durability = .async,
+        .automatic_gc = false,
+        .value_threshold = 0,
+        .vlog_file_size = @import("vlog/manager.zig").min_file_size,
+        .block_cache_size = 0,
+    });
+    defer db.deinit();
+    const value = try std.testing.allocator.alloc(u8, 300 * 1024);
+    defer std.testing.allocator.free(value);
+    var ids: [2]u64 = undefined;
+    for ([_][]const u8{ "a", "c", "e", "b", "d", "f" }, 0..) |key, i| {
+        @memset(value, key[0]);
+        try db.put(key, value);
+        ids[i / 3] = db.vlog.writer.file_id;
+    }
+    try std.testing.expect(ids[0] != ids[1]);
+    for ([_]bool{ false, true }) |reverse| {
+        const before = db.vlog.reader_acquisitions.load(.monotonic);
+        const rows = try db.scanWithOptions(.{ .reverse = reverse });
+        defer db.freeScan(rows);
+        try std.testing.expectEqual(@as(usize, 6), rows.len);
+        for (rows, 0..) |row, i| {
+            const expected: u8 = @intCast('a' + if (reverse) 5 - i else i);
+            try std.testing.expectEqual(expected, row.key[0]);
+            try std.testing.expectEqual(value.len, row.value.len);
+            for (row.value) |byte| {
+                try std.testing.expectEqual(expected, byte);
+            }
+        }
+        try std.testing.expectEqual(before + 6, db.vlog.reader_acquisitions.load(.monotonic));
+        for (ids) |id| {
+            db.vlog.evictReader(id);
+            try std.testing.expect(!db.vlog.hasReader(id));
+        }
+        try std.testing.expectEqual(@as(usize, 0), db.active_reads.load(.acquire));
+    }
+}
+
+test "scan leases: captured old targets survive GC before their first reader acquisition" {
+    const a = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{ .iterate = true });
+    defer tmp.cleanup();
+    const io = Io{ .backend = std.testing.io };
+    var db = try Db.open(a, io, tmp.dir, .{
+        .durability = .async,
+        .automatic_gc = false,
+        .l0_compaction_trigger = 100,
+    });
+    defer db.deinit();
+    const old: [600]u8 = @splat('a');
+    const newer: [600]u8 = @splat('b');
+    try db.put("key", &old);
+    try db.flush();
+    const old_id = db.vlog.writer.file_id;
+
+    {
+        var view = try View.capture(&db);
+        defer view.deinit(&db);
+        try db.put("key", &newer);
+        try db.flush();
+        db.options.l0_compaction_trigger = 2;
+        try db.collectGarbage();
+        try std.testing.expect(!db.vlog.hasReader(old_id));
+        try std.testing.expectEqual(@as(usize, 1), db.active_reads.load(.acquire));
+
+        const rows = try scanCaptured(&view, &db, .{});
+        defer db.freeScan(rows);
+        try std.testing.expectEqual(@as(usize, 1), rows.len);
+        try std.testing.expectEqualSlices(u8, &old, rows[0].value);
+        db.vlog.evictReader(old_id);
+        try std.testing.expect(!db.vlog.hasReader(old_id));
+        try std.testing.expectEqual(@as(usize, 1), db.active_reads.load(.acquire));
+    }
+    try db.collectGarbage();
+    var name: [32]u8 = undefined;
+    try std.testing.expectError(error.FileNotFound, db.vlog_dir.openFile(
+        io.backend,
+        try std.fmt.bufPrint(&name, "{d:0>6}.vlog", .{old_id}),
+        .{},
+    ));
+    const current = (try db.get("key")).?;
+    defer a.free(current);
+    try std.testing.expectEqualSlices(u8, &newer, current);
 }
