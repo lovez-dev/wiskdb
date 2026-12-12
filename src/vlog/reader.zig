@@ -37,6 +37,10 @@ pub const Reader = struct {
     // admission; cached bytes and requested records are still fully validated.
     sequential_hint: std.atomic.Value(u64) = .init(0),
 
+    // Per-reader test instrumentation: no shared counter and no release overhead.
+    validation_checks: if (@import("builtin").is_test) std.atomic.Value(usize) else void =
+        if (@import("builtin").is_test) .init(0) else {},
+
     const page_bytes = 64 * 1024;
     const page_namespace: u64 = 1 << 63;
 
@@ -111,11 +115,10 @@ pub const Reader = struct {
             }
         }
         if (!record_checked and cache_enabled and cache.?.canStore(cache_key, 1)) {
-            if (cache.?.acquire(cache_key)) |cached| {
+            if (cache.?.acquireVlog(cache_key, null)) |cached| {
                 var held = cached;
                 defer held.release();
-                const value = try validatedValue(held.bytes(), expected_key, value_len);
-                return target.copy(value);
+                return self.copyCachedValue(held, expected_key, value_len, target);
             }
         }
 
@@ -129,10 +132,10 @@ pub const Reader = struct {
             // A complete read proves the record extent, without a separate
             // header preflight or stat. No result storage exists before CRCs,
             // exact lengths and key identity have all been checked.
-            const value = try validatedValue(bytes, expected_key, value_len);
+            const value = try self.validatedValue(bytes, expected_key, value_len);
             const result = try target.copy(value);
             if (cache_enabled and cache.?.canStore(cache_key, record_len)) {
-                var held = cache.?.insertCopy(cache_key, bytes) catch return result;
+                var held = cache.?.insertVerifiedVlogCopy(cache_key, bytes) catch return result;
                 held.release();
             }
             return result;
@@ -233,21 +236,26 @@ pub const Reader = struct {
         };
         // A record hit suppresses the page lookup and its admission counters.
         // The discriminator identifies the byte layout without interpreting data.
-        if (cache.acquireEither(record_key, key)) |cached| {
-            var held = cached.handle;
+        if (cache.acquireVlog(record_key, key)) |cached| {
+            var held = cached;
             defer held.release();
-            if (cached.choice == .primary) {
-                const value = try validatedValue(held.bytes(), expected_key, value_len);
-                return .{ .value = try target.copy(value) };
+            switch (held) {
+                .raw, .verified => return .{
+                    .value = try self.copyCachedValue(held, expected_key, value_len, target),
+                },
+                .page => |page_handle| {
+                    _ = self.page_lookups.fetchAdd(1, .monotonic);
+                    _ = self.page_hits.fetchAdd(1, .monotonic);
+                    const bytes = page_handle.bytes();
+                    if (bytes.len < start + record_len) return .fallback;
+                    const value = try self.validatedValue(
+                        bytes[start..][0..record_len],
+                        expected_key,
+                        value_len,
+                    );
+                    return .{ .value = try target.copy(value) };
+                },
             }
-            _ = self.page_lookups.fetchAdd(1, .monotonic);
-            _ = self.page_hits.fetchAdd(1, .monotonic);
-            const bytes = held.bytes();
-            // Defensive fallback also permits a future partial-page admission
-            // policy: a cached prefix must never reject a legitimate append.
-            if (bytes.len < start + record_len) return .fallback;
-            const value = try validatedValue(bytes[start..][0..record_len], expected_key, value_len);
-            return .{ .value = try target.copy(value) };
         }
         _ = self.page_lookups.fetchAdd(1, .monotonic);
 
@@ -266,7 +274,7 @@ pub const Reader = struct {
         const got = self.file.readPositionalAll(self.io.backend, page, page_offset) catch
             return .fallback;
         if (got != page.len) return .fallback;
-        const value = try validatedValue(page[start..][0..record_len], expected_key, value_len);
+        const value = try self.validatedValue(page[start..][0..record_len], expected_key, value_len);
         const result = try target.copy(value);
         transferred = true; // insertOwned consumes page on errors and duplicate races.
         var held = cache.insertOwned(key, .{
@@ -278,32 +286,38 @@ pub const Reader = struct {
         return .{ .value = result };
     }
 
+    fn copyCachedValue(
+        self: *Reader,
+        cached: @import("../cache/block_cache.zig").VlogHandle,
+        expected_key: []const u8,
+        value_len: usize,
+        target: Target,
+    ) ![]const u8 {
+        const value = switch (cached) {
+            .raw => |held| try self.validatedValue(held.bytes(), expected_key, value_len),
+            .verified => |held| blk: {
+                if (!held.matches(expected_key, value_len)) return error.VLogCorrupted;
+                break :blk held.value();
+            },
+            .page => unreachable,
+        };
+        return target.copy(value);
+    }
+
     fn validatedValue(
+        self: *Reader,
         record: []const u8,
         expected_key: []const u8,
         value_len: usize,
     ) error{ VLogCorrupted, UnsupportedFormatVersion }![]const u8 {
-        const h = try entry.decodeHeader(record);
-        if (h.key_len != expected_key.len or h.val_len != value_len) {
+        if (comptime @import("builtin").is_test) {
+            _ = self.validation_checks.fetchAdd(1, .monotonic);
+        }
+        const decoded = try entry.decodeRecord(record);
+        if (decoded.value.len != value_len or !std.mem.eql(u8, decoded.key, expected_key)) {
             return error.VLogCorrupted;
         }
-        const key_end = std.math.add(usize, entry.header_len, h.key_len) catch
-            return error.VLogCorrupted;
-        const value_end = std.math.add(usize, key_end, h.val_len) catch
-            return error.VLogCorrupted;
-        const record_end = std.math.add(usize, value_end, entry.crc_len) catch
-            return error.VLogCorrupted;
-        if (record_end != record.len or
-            !std.mem.eql(u8, record[entry.header_len..key_end], expected_key))
-        {
-            return error.VLogCorrupted;
-        }
-        if (crc.crc32(record[entry.header_len..value_end]) !=
-            std.mem.readInt(u32, record[value_end..][0..entry.crc_len], .little))
-        {
-            return error.VLogCorrupted;
-        }
-        return record[key_end..value_end];
+        return decoded.value;
     }
 
     /// Validate an index pointer before allocating its key/value buffers. This
@@ -608,6 +622,107 @@ pub const Reader = struct {
 
     pub const Holder = refcount.RefCounted(Reader, destroy);
 };
+
+test "reader verified cache: trusted hits skip CRC but raw records and pages revalidate" {
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const a = std.testing.allocator;
+    const io = Io{ .backend = std.testing.io };
+    var writer = try @import("writer.zig").Writer.create(tmp.dir, io, 109, 1 << 20);
+    defer writer.close(io);
+    const pointer = try writer.append(io, 7, 0, "key", "value", null);
+    const holder = try Reader.open(a, tmp.dir, io, 109);
+    defer holder.release();
+    var cache = BlockCache.init(a, io, 1 << 20);
+    defer cache.deinit();
+    cache.enableProfiling(true);
+    var result: [5]u8 = undefined;
+    _ = try holder.data.readValueTo(pointer.offset, "key", 5, .{ .buffer = &result }, &cache, 8192);
+    const checks = holder.data.validation_checks.load(.monotonic);
+    const locks = cache.profiles().lookup.acquisitions;
+    _ = try holder.data.readValueTo(pointer.offset, "key", 5, .{ .buffer = &result }, &cache, 8192);
+    try std.testing.expectEqualStrings("value", &result);
+    try std.testing.expectEqual(checks, holder.data.validation_checks.load(.monotonic));
+    try std.testing.expectEqual(locks + 1, cache.profiles().lookup.acquisitions);
+
+    var failing = std.testing.FailingAllocator.init(a, .{ .fail_index = 0 });
+    for ([_][]const u8{ "bad", "keys" }) |wrong_key| {
+        try std.testing.expectError(error.VLogCorrupted, holder.data.readValueTo(
+            pointer.offset,
+            wrong_key,
+            5,
+            .{ .allocator = failing.allocator() },
+            &cache,
+            8192,
+        ));
+    }
+    try std.testing.expectError(error.VLogCorrupted, holder.data.readValueTo(
+        pointer.offset,
+        "key",
+        4,
+        .{ .allocator = failing.allocator() },
+        &cache,
+        8192,
+    ));
+    try std.testing.expect(!failing.has_induced_failure);
+
+    const key = @import("../cache/block_cache.zig").Key{ .file_id = 109, .offset = 0 };
+    try std.testing.expect(cache.acquire(key) == null);
+    var trusted = cache.acquireVlog(key, null).?;
+    var trusted_record: [128]u8 = undefined;
+    const trusted_len = trusted.verified.record().len;
+    @memcpy(trusted_record[0..trusted_len], trusted.verified.record());
+    trusted.release();
+    var raw = try cache.insertCopy(key, trusted_record[0..trusted_len]);
+    raw.release();
+    const before_both = holder.data.validation_checks.load(.monotonic);
+    _ = try holder.data.readValueTo(0, "key", 5, .{ .buffer = &result }, &cache, 8192);
+    try std.testing.expectEqual(before_both, holder.data.validation_checks.load(.monotonic));
+
+    cache.invalidateFile(109);
+    raw = try cache.insertCopy(key, trusted_record[0..trusted_len]);
+    raw.release();
+    const before_raw = holder.data.validation_checks.load(.monotonic);
+    _ = try holder.data.readValueTo(0, "key", 5, .{ .buffer = &result }, &cache, 8192);
+    try std.testing.expectEqual(before_raw + 1, holder.data.validation_checks.load(.monotonic));
+    raw = cache.acquire(key).?;
+    @constCast(raw.bytes())[entry.header_len + 3] ^= 1;
+    raw.release();
+    try std.testing.expectError(error.VLogCorrupted, holder.data.readValueTo(
+        0,
+        "key",
+        5,
+        .{ .allocator = failing.allocator() },
+        &cache,
+        8192,
+    ));
+    try std.testing.expect(!failing.has_induced_failure);
+    cache.invalidateFile(109);
+
+    // Raw pages never inherit verification from any neighboring record.
+    var page: [Reader.page_bytes]u8 = @splat(0);
+    try disk.preadAll(writer.file, io, page[0..48], 0);
+    raw = try cache.insertCopy(.{ .file_id = 109, .offset = Reader.page_namespace }, &page);
+    raw.release();
+    holder.data.read_ahead_extent = Reader.page_bytes;
+    const before_page = holder.data.validation_checks.load(.monotonic);
+    for (0..2) |_| {
+        _ = try holder.data.readValueTo(0, "key", 5, .{ .buffer = &result }, &cache, 8192);
+    }
+    try std.testing.expectEqual(before_page + 2, holder.data.validation_checks.load(.monotonic));
+    raw = cache.acquire(.{ .file_id = 109, .offset = Reader.page_namespace }).?;
+    @constCast(raw.bytes())[entry.header_len + 3] ^= 1;
+    raw.release();
+    try std.testing.expectError(error.VLogCorrupted, holder.data.readValueTo(
+        0,
+        "key",
+        5,
+        .{ .allocator = failing.allocator() },
+        &cache,
+        8192,
+    ));
+    try std.testing.expect(!failing.has_induced_failure);
+}
 
 test "reader pages: combined lookup prioritizes records and counts only page attempts" {
     var tmp = std.testing.tmpDir(.{});

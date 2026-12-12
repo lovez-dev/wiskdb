@@ -6,8 +6,25 @@ const std = @import("std");
 
 const Io = @import("../io/io.zig").Io;
 const lp = @import("../util/lock_profile.zig");
+const vlog_format = @import("../vlog/format.zig");
 
 pub const Key = struct { file_id: u64, offset: u64 };
+
+// Domain is never supplied by raw public APIs. Both domains route by Key and
+// share the same shard LRU and retained-allocation budget.
+const MapKey = struct {
+    file_id: u64,
+    offset: u64,
+    domain: enum { raw, verified_vlog },
+
+    fn raw(key: Key) MapKey {
+        return .{ .file_id = key.file_id, .offset = key.offset, .domain = .raw };
+    }
+
+    fn verified(key: Key) MapKey {
+        return .{ .file_id = key.file_id, .offset = key.offset, .domain = .verified_vlog };
+    }
+};
 
 /// Immutable block bytes and their complete allocation, including any trailer.
 /// allocator must remain valid until the cache releases this allocation.
@@ -18,7 +35,8 @@ pub const OwnedBytes = struct {
 };
 
 const Entry = struct {
-    key: Key,
+    key: MapKey,
+    verified_header: ?vlog_format.Header = null,
     data: []u8,
     allocation: []u8,
     data_allocator: std.mem.Allocator,
@@ -48,6 +66,267 @@ pub const Handle = struct {
     }
 };
 
+/// One immutable, fully checked record pin. Accessors expose only const slices;
+/// callers must still match the requested identity before allocating a result.
+pub const VerifiedVlogHandle = struct {
+    pin: *opaque {},
+
+    fn fromHandle(held: Handle) VerifiedVlogHandle {
+        return .{ .pin = @ptrCast(held.entry) };
+    }
+
+    fn pinnedEntry(self: VerifiedVlogHandle) *Entry {
+        return @ptrCast(@alignCast(self.pin));
+    }
+
+    pub fn header(self: VerifiedVlogHandle) vlog_format.Header {
+        return self.pinnedEntry().verified_header.?;
+    }
+
+    pub fn record(self: VerifiedVlogHandle) []const u8 {
+        return self.pinnedEntry().data;
+    }
+
+    pub fn key(self: VerifiedVlogHandle) []const u8 {
+        return self.record()[vlog_format.header_len..][0..self.header().key_len];
+    }
+
+    pub fn value(self: VerifiedVlogHandle) []const u8 {
+        const start = vlog_format.header_len + @as(usize, self.header().key_len);
+        return self.record()[start..][0..self.header().val_len];
+    }
+
+    pub fn matches(self: VerifiedVlogHandle, expected_key: []const u8, value_len: usize) bool {
+        return self.header().val_len == value_len and std.mem.eql(u8, self.key(), expected_key);
+    }
+
+    pub fn release(self: *VerifiedVlogHandle) void {
+        const previous = self.pinnedEntry().refs.fetchSub(1, .release);
+        // No entry access is permitted after the last pin is published.
+        std.debug.assert(previous > 0);
+        self.* = undefined;
+    }
+};
+
+pub const VlogHandle = union(enum) {
+    raw: Handle,
+    verified: VerifiedVlogHandle,
+    page: Handle,
+
+    pub fn release(self: *VlogHandle) void {
+        switch (self.*) {
+            inline else => |*held| held.release(),
+        }
+    }
+};
+
+fn testVlogRecord(seq: u64, key: []const u8, value: []const u8, out: []u8) []u8 {
+    var header: [vlog_format.header_len]u8 = undefined;
+    vlog_format.encodeHeader(&header, seq, 0, @intCast(key.len), @intCast(value.len));
+    @memcpy(out[0..header.len], &header);
+    const key_end = header.len + key.len;
+    const value_end = key_end + value.len;
+    @memcpy(out[header.len..key_end], key);
+    @memcpy(out[key_end..value_end], value);
+    std.mem.writeInt(u32, out[value_end..][0..4], vlog_format.entryCrc(key, value), .little);
+    return out[0 .. value_end + 4];
+}
+
+test "block cache verified: domains isolate raw bytes and preserve duplicate winner metadata" {
+    var cache = BlockCache.init(std.testing.allocator, .{ .backend = std.testing.io }, 1024);
+    defer cache.deinit();
+    cache.enableProfiling(true);
+    const key = Key{ .file_id = 5, .offset = 0 };
+    var bytes: [128]u8 = undefined;
+    var first = try cache.insertVerifiedVlogCopy(key, testVlogRecord(7, "key", "value", &bytes));
+    const retained = first.record().len;
+    // A mutable caller buffer does not alias the cache allocation.
+    var loser = try cache.insertVerifiedVlogCopy(key, testVlogRecord(8, "other", "x", &bytes));
+    try std.testing.expectEqual(@as(u64, 7), loser.header().seq);
+    try std.testing.expect(loser.matches("key", 5));
+    try std.testing.expect(!loser.matches("other", 1));
+    try std.testing.expectEqualStrings("value", loser.value());
+    loser.release();
+    try std.testing.expect(cache.acquire(key) == null);
+    var raw = try cache.insertCopy(key, "unvalidated");
+    const before = cache.profiles().lookup.acquisitions;
+    var selected = cache.acquireVlog(key, .{ .file_id = 5, .offset = 1 << 63 }).?;
+    try std.testing.expectEqual(.verified, std.meta.activeTag(selected));
+    try std.testing.expectEqual(before + 1, cache.profiles().lookup.acquisitions);
+    selected.release();
+    try std.testing.expectEqual(retained + raw.bytes().len, cache.stats().bytes);
+    raw.release();
+    cache.invalidateFile(5);
+    try std.testing.expect(cache.acquire(key) == null);
+    try std.testing.expectEqualStrings("value", first.value());
+    // Pinned verified entries survive invalidation, sharing the same LRU budget.
+    first.release();
+    cache.invalidateFile(5);
+    try std.testing.expect(cache.acquireVlog(key, null) == null);
+    try std.testing.expectEqual(@as(usize, 0), cache.stats().bytes);
+}
+
+test "block cache verified: malformed admission precedes allocation and OOM cleans up" {
+    const a = std.testing.allocator;
+    var storage: [128]u8 = undefined;
+    const record = testVlogRecord(1, "key", "value", &storage);
+    var failing = std.testing.FailingAllocator.init(a, .{ .fail_index = 0 });
+    var cache = BlockCache.init(failing.allocator(), .{ .backend = std.testing.io }, 1024);
+    defer cache.deinit();
+    const key = Key{ .file_id = 1, .offset = 0 };
+    for (0..record.len) |length| {
+        try std.testing.expectError(error.VLogCorrupted, cache.insertVerifiedVlogCopy(key, record[0..length]));
+    }
+    for (0..record.len) |position| {
+        var corrupt: [128]u8 = undefined;
+        @memcpy(corrupt[0..record.len], record);
+        corrupt[position] ^= 1;
+        try std.testing.expectError(error.VLogCorrupted, cache.insertVerifiedVlogCopy(key, corrupt[0..record.len]));
+    }
+    try std.testing.expect(!failing.has_induced_failure);
+    try std.testing.expectError(error.OutOfMemory, cache.insertVerifiedVlogCopy(key, record));
+    try std.testing.expect(failing.has_induced_failure);
+
+    for (0..4) |fail_index| {
+        var oom = std.testing.FailingAllocator.init(a, .{ .fail_index = fail_index });
+        var candidate = BlockCache.init(oom.allocator(), .{ .backend = std.testing.io }, 1024);
+        defer candidate.deinit();
+        if (candidate.insertVerifiedVlogCopy(key, record)) |held| {
+            var pin = held;
+            pin.release();
+        } else |err| {
+            try std.testing.expectEqual(error.OutOfMemory, err);
+            try std.testing.expectEqual(@as(usize, 0), candidate.stats().bytes);
+        }
+    }
+}
+
+test "block cache verified: both domains share eviction budget and concurrent pins" {
+    const Context = struct {
+        cache: *BlockCache,
+        start: *std.atomic.Value(bool),
+        failure: ?anyerror = null,
+
+        fn run(self: *@This()) void {
+            while (!self.start.load(.acquire)) std.atomic.spinLoopHint();
+            self.exercise() catch |err| {
+                self.failure = err;
+            };
+        }
+
+        fn exercise(self: *@This()) !void {
+            var storage: [128]u8 = undefined;
+            const record = testVlogRecord(1, "key", "value", &storage);
+            for (0..128) |i| {
+                var held = try self.cache.insertVerifiedVlogCopy(.{ .file_id = 9, .offset = 0 }, record);
+                defer held.release();
+                self.cache.invalidateFile(9);
+                var raw = try self.cache.insertCopy(.{ .file_id = 10, .offset = i }, "evict");
+                raw.release();
+                var found = self.cache.acquireVlog(.{ .file_id = 9, .offset = 0 }, null).?;
+                defer found.release();
+                try std.testing.expect(found.verified.matches("key", 5));
+                try std.testing.expectEqualStrings("value", held.value());
+            }
+        }
+    };
+    var cache = BlockCache.init(std.testing.allocator, .{ .backend = std.testing.io }, 64);
+    defer cache.deinit();
+    var start = std.atomic.Value(bool).init(false);
+    var contexts: [4]Context = undefined;
+    var threads: [4]std.Thread = undefined;
+    var started: usize = 0;
+    {
+        defer {
+            start.store(true, .release);
+            for (threads[0..started]) |thread| thread.join();
+        }
+        for (&contexts, 0..) |*context, i| {
+            context.* = .{ .cache = &cache, .start = &start };
+            threads[i] = try std.Thread.spawn(.{}, Context.run, .{context});
+            started += 1;
+        }
+    }
+    for (contexts) |context| if (context.failure) |err| return err;
+    cache.invalidateFile(9);
+    cache.invalidateFile(10);
+    try std.testing.expectEqual(@as(usize, 0), cache.stats().bytes);
+    try std.testing.expect(cache.stats().evictions > 0);
+}
+
+test "block cache verified: combined choices preserve sharding priority and one-lock hits" {
+    for ([_]usize{ 1, 4 }) |count| {
+        var cache = BlockCache.initSharded(
+            std.testing.allocator,
+            .{ .backend = std.testing.io },
+            4096,
+            count,
+        );
+        defer cache.deinit();
+        cache.enableProfiling(true);
+        const key = Key{ .file_id = 1, .offset = 0 };
+        for ([_]bool{ false, true }) |different| {
+            if (different and count == 1) continue;
+            var page = Key{ .file_id = 1, .offset = 1 << 63 };
+            while ((cache.shardIndex(key) != cache.shardIndex(page)) != different) page.offset += 1;
+            cache.invalidateFile(1);
+            var raw_page = try cache.insertCopy(page, "page");
+            raw_page.release();
+            var before = cache.profiles().lookup.acquisitions;
+            var stats_before = cache.stats();
+            var selected = cache.acquireVlog(key, page).?;
+            try std.testing.expectEqual(.page, std.meta.activeTag(selected));
+            try std.testing.expectEqual(
+                before + @as(u64, if (different) 2 else 1),
+                cache.profiles().lookup.acquisitions,
+            );
+            var stats_after = cache.stats();
+            try std.testing.expectEqual(stats_before.hits + 1, stats_after.hits);
+            try std.testing.expectEqual(stats_before.misses + 1, stats_after.misses);
+            selected.release();
+
+            var storage: [128]u8 = undefined;
+            var verified = try cache.insertVerifiedVlogCopy(key, testVlogRecord(1, "key", "value", &storage));
+            verified.release();
+            before = cache.profiles().lookup.acquisitions;
+            stats_before = cache.stats();
+            selected = cache.acquireVlog(key, page).?;
+            try std.testing.expectEqual(.verified, std.meta.activeTag(selected));
+            try std.testing.expect(selected.verified.matches("key", 5));
+            try std.testing.expectEqual(before + 1, cache.profiles().lookup.acquisitions);
+            stats_after = cache.stats();
+            try std.testing.expectEqual(stats_before.hits + 1, stats_after.hits);
+            try std.testing.expectEqual(stats_before.misses, stats_after.misses);
+            selected.release();
+
+            var raw = try cache.insertCopy(key, "raw");
+            raw.release();
+            before = cache.profiles().lookup.acquisitions;
+            stats_before = cache.stats();
+            selected = cache.acquireVlog(key, page).?;
+            try std.testing.expectEqual(.verified, std.meta.activeTag(selected));
+            try std.testing.expectEqual(before + 1, cache.profiles().lookup.acquisitions);
+            stats_after = cache.stats();
+            try std.testing.expectEqual(stats_before.hits + 1, stats_after.hits);
+            try std.testing.expectEqual(stats_before.misses, stats_after.misses);
+            selected.release();
+
+            cache.invalidateFile(1);
+            try std.testing.expectEqual(@as(usize, 0), cache.stats().bytes);
+            before = cache.profiles().lookup.acquisitions;
+            stats_before = cache.stats();
+            try std.testing.expect(cache.acquireVlog(key, page) == null);
+            try std.testing.expectEqual(
+                before + @as(u64, if (different) 2 else 1),
+                cache.profiles().lookup.acquisitions,
+            );
+            stats_after = cache.stats();
+            try std.testing.expectEqual(stats_before.hits, stats_after.hits);
+            try std.testing.expectEqual(stats_before.misses + 2, stats_after.misses);
+        }
+    }
+}
+
 pub const Stats = struct { hits: u64, misses: u64, evictions: u64, bytes: usize };
 
 pub const Shard = struct {
@@ -55,7 +334,7 @@ pub const Shard = struct {
     io: Io,
     capacity: usize,
     used: usize = 0,
-    map: std.AutoHashMap(Key, *Entry),
+    map: std.AutoHashMap(MapKey, *Entry),
     removals_since_rehash: usize = 0,
     lru: std.DoublyLinkedList = .{},
     mutex: Io.Mutex = Io.Mutex.init,
@@ -71,7 +350,7 @@ pub const Shard = struct {
             .allocator = allocator,
             .io = io,
             .capacity = @max(capacity, 1),
-            .map = std.AutoHashMap(Key, *Entry).init(allocator),
+            .map = std.AutoHashMap(MapKey, *Entry).init(allocator),
         };
     }
 
@@ -98,6 +377,10 @@ pub const Shard = struct {
     // Caller owns the shard mutex; each attempted key retains normal hit/miss,
     // pinning and LRU semantics even when two lookups share one critical section.
     fn acquireLocked(self: *Shard, key: Key) ?Handle {
+        return self.acquireDomainLocked(.raw(key), true);
+    }
+
+    fn acquireDomainLocked(self: *Shard, key: MapKey, count_miss: bool) ?Handle {
         if (self.map.get(key)) |entry| {
             self.hits += 1;
             _ = entry.refs.fetchAdd(1, .monotonic);
@@ -105,7 +388,7 @@ pub const Shard = struct {
             self.lru.prepend(&entry.lru);
             return .{ .cache = self, .entry = entry };
         }
-        self.misses += 1;
+        if (count_miss) self.misses += 1;
         return null;
     }
 
@@ -122,12 +405,22 @@ pub const Shard = struct {
     /// data must be contained in allocation, which must be the complete slice
     /// returned by owned.allocator. The budget counts retained allocation bytes.
     pub fn insertOwned(self: *Shard, key: Key, owned: OwnedBytes) !Handle {
+        return self.insertDomainOwned(.raw(key), owned, null);
+    }
+
+    fn insertDomainOwned(
+        self: *Shard,
+        key: MapKey,
+        owned: OwnedBytes,
+        verified_header: ?vlog_format.Header,
+    ) !Handle {
         const candidate = self.allocator.create(Entry) catch |err| {
             owned.allocator.free(owned.allocation);
             return err;
         };
         candidate.* = .{
             .key = key,
+            .verified_header = verified_header,
             .data = owned.data,
             .allocation = owned.allocation,
             .data_allocator = owned.allocator,
@@ -186,7 +479,7 @@ pub const Shard = struct {
     // This is allocation-free and moves only map slots, never pinned Entries.
     // At most 1/8 of the slots can be tombstones between rebuilds. Combined
     // with HashMap's 80% live-entry limit, this leaves room to stop misses.
-    fn removeIndexLocked(self: *Shard, key: Key) void {
+    fn removeIndexLocked(self: *Shard, key: MapKey) void {
         const removed = self.map.remove(key);
         std.debug.assert(removed);
         self.removals_since_rehash += 1;
@@ -447,6 +740,47 @@ pub const BlockCache = struct {
 
     pub fn acquire(self: *BlockCache, key: Key) ?Handle {
         return self.shards[self.shardIndex(key)].acquire(key);
+    }
+
+    /// Verified records take priority over raw records and optional raw pages.
+    /// Same-shard choices share one lock; no two shard locks are held together.
+    pub fn acquireVlog(self: *BlockCache, key: Key, page: ?Key) ?VlogHandle {
+        const shard = &self.shards[self.shardIndex(key)];
+        {
+            var guard = shard.lookup_profile.lock(&shard.mutex, shard.io);
+            defer guard.unlock();
+            if (shard.acquireDomainLocked(.verified(key), false)) |held| {
+                return .{ .verified = .fromHandle(held) };
+            }
+            if (shard.acquireDomainLocked(.raw(key), true)) |held| return .{ .raw = held };
+            if (page) |page_key| {
+                if (self.shardIndex(page_key) == self.shardIndex(key)) {
+                    if (shard.acquireLocked(page_key)) |held| return .{ .page = held };
+                    return null;
+                }
+            }
+        }
+        if (page) |page_key| {
+            if (self.acquire(page_key)) |held| return .{ .page = held };
+        }
+        return null;
+    }
+
+    /// Copies validated bytes into a private immutable allocation. Validation
+    /// precedes allocation, and duplicate winners retain their own metadata.
+    pub fn insertVerifiedVlogCopy(
+        self: *BlockCache,
+        key: Key,
+        bytes: []const u8,
+    ) !VerifiedVlogHandle {
+        const decoded = try vlog_format.decodeRecord(bytes);
+        const shard = &self.shards[self.shardIndex(key)];
+        const data = try shard.allocator.dupe(u8, bytes);
+        return .fromHandle(try shard.insertDomainOwned(.verified(key), .{
+            .data = data,
+            .allocation = data,
+            .allocator = shard.allocator,
+        }, decoded.header));
     }
 
     pub const EitherHandle = struct {

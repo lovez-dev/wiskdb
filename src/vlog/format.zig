@@ -86,12 +86,66 @@ pub fn decodeHeader(raw: []const u8) error{ VLogCorrupted, UnsupportedFormatVers
     };
 }
 
+/// Validates one exact unpadded record without allocating. Callers may retain
+/// the returned slices only while the supplied bytes remain immutable and live.
+pub const Record = struct {
+    header: Header,
+    key: []const u8,
+    value: []const u8,
+};
+
+pub fn decodeRecord(raw: []const u8) error{ VLogCorrupted, UnsupportedFormatVersion }!Record {
+    const h = try decodeHeader(raw);
+    const key_end = std.math.add(usize, header_len, h.key_len) catch
+        return error.VLogCorrupted;
+    const value_end = std.math.add(usize, key_end, h.val_len) catch
+        return error.VLogCorrupted;
+    const record_end = std.math.add(usize, value_end, crc_len) catch
+        return error.VLogCorrupted;
+    if (record_end != raw.len) return error.VLogCorrupted;
+    if (crc.crc32(raw[header_len..value_end]) != coding.getU32(raw[value_end..][0..crc_len])) {
+        return error.VLogCorrupted;
+    }
+    return .{ .header = h, .key = raw[header_len..key_end], .value = raw[key_end..value_end] };
+}
+
 /// CRC32 over `key || value` without concatenating them into a buffer.
 pub fn entryCrc(key: []const u8, value: []const u8) u32 {
     var h = crc.Crc32.init();
     h.update(key);
     h.update(value);
     return h.final();
+}
+
+test "entry record decoder rejects exact extent mismatches and repaired structural defects" {
+    var raw: [42]u8 = undefined;
+    var header: [header_len]u8 = undefined;
+    encodeHeader(&header, 9, 0, 1, 1);
+    @memcpy(raw[0..header_len], &header);
+    raw[header_len] = 'k';
+    raw[header_len + 1] = 'v';
+    coding.putU32(raw[38..42], entryCrc("k", "v"));
+    const decoded = try decodeRecord(&raw);
+    try std.testing.expectEqualStrings("k", decoded.key);
+    try std.testing.expectEqualStrings("v", decoded.value);
+    try std.testing.expectEqual(@as(u64, 9), decoded.header.seq);
+
+    var extra: [43]u8 = @splat(0);
+    @memcpy(extra[0..raw.len], &raw);
+    try std.testing.expectError(error.VLogCorrupted, decodeRecord(&extra));
+    for ([_]usize{ 6, 7 }) |position| {
+        var bad = raw;
+        bad[position] = 1;
+        coding.putU32(bad[32..36], crc.crc32(bad[0..32]));
+        try std.testing.expectError(error.VLogCorrupted, decodeRecord(&bad));
+    }
+    var bad = raw;
+    coding.putU16(bad[4..6], version + 1);
+    coding.putU32(bad[32..36], crc.crc32(bad[0..32]));
+    try std.testing.expectError(error.UnsupportedFormatVersion, decodeRecord(&bad));
+    encodeHeader(&header, 9, 0, std.math.maxInt(u32), std.math.maxInt(u32));
+    @memcpy(bad[0..header_len], &header);
+    try std.testing.expectError(error.VLogCorrupted, decodeRecord(&bad));
 }
 
 test "entry header roundtrip; every structural defect is rejected" {
