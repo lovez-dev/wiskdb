@@ -36,6 +36,10 @@ claim of cold-device I/O. Full values and deleted keys are verified outside timi
 another close/reopen after all phases. During reads, the measured code also checks value length
 and samples; the Python runner independently checks operation counts and checksums.
 
+The sled adapter retries only transient lock contention during untimed open/reopen: at most
+999 waits of 5 ms. This includes sled 0.34.7's exact wrapped OS lock error for the expected
+`db` file; unrelated I/O errors fail immediately, and exhausted retries return the original error.
+
 All engines use a 64 MiB configured cache. Cache accounting and ancillary memory differ across
 engines; this is not an equal-RSS experiment. Other algorithms and compression use engine defaults.
 An async mode describes acknowledgement durability, not the same internal representation: redb

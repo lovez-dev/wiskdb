@@ -284,9 +284,38 @@ impl Engine for Redb {
     }
 }
 
-// sled may release its final file lock from a background owner after Db::drop.
-// Reopening happens outside measured operations; only transient lock errors retry.
+// sled 0.34.7 config::try_lock wraps the OS error in Other and loses its kind.
+// Match only its exact expected file and a complete WouldBlock debug representation.
+fn sled_lock_is_transient(error: &io::Error, lock_path: &std::path::Path) -> bool {
+    if error.kind() == io::ErrorKind::WouldBlock {
+        return true;
+    }
+    if error.kind() != io::ErrorKind::Other {
+        return false;
+    }
+    let message = error.to_string();
+    let prefix = format!("could not acquire lock on {:?}: ", lock_path.to_string_lossy());
+    let Some(cause) = message.strip_prefix(&prefix) else {
+        return false;
+    };
+    if cause == format!("{:?}", io::Error::from(io::ErrorKind::WouldBlock)) {
+        return true;
+    }
+    let Some(code) = cause
+        .strip_prefix("Os { code: ")
+        .and_then(|rest| rest.split_once(',').map(|(code, _)| code))
+        .and_then(|code| code.parse::<i32>().ok())
+    else {
+        return false;
+    };
+    let original = io::Error::from_raw_os_error(code);
+    original.kind() == io::ErrorKind::WouldBlock && cause == format!("{original:?}")
+}
+
+// A background owner may briefly retain sled's lock after Db::drop. Reopen and
+// bounded waits stay outside measured operations, and the final error is unchanged.
 fn retry_sled_open<T>(
+    lock_path: &std::path::Path,
     retries: usize,
     mut open: impl FnMut() -> std::result::Result<T, sled::Error>,
     mut wait: impl FnMut(),
@@ -294,7 +323,7 @@ fn retry_sled_open<T>(
     for attempt in 0..=retries {
         match open() {
             Err(sled::Error::Io(error))
-                if error.kind() == io::ErrorKind::WouldBlock && attempt < retries =>
+                if attempt < retries && sled_lock_is_transient(&error, lock_path) =>
             {
                 wait();
             }
@@ -316,6 +345,7 @@ impl Sled {
             .cache_capacity(CACHE_BYTES as u64)
             .flush_every_ms(None);
         let db = retry_sled_open(
+            &config.path.join("db"),
             999,
             || options.clone().open(),
             || std::thread::sleep(std::time::Duration::from_millis(5)),
@@ -871,6 +901,7 @@ mod tests {
         let mut attempts = 0;
         let mut waits = 0;
         let result = retry_sled_open(
+            std::path::Path::new("fixture/db"),
             3,
             || {
                 attempts += 1;
@@ -892,6 +923,7 @@ mod tests {
         let mut attempts = 0;
         let mut waits = 0;
         let result: std::result::Result<(), sled::Error> = retry_sled_open(
+            std::path::Path::new("fixture/db"),
             3,
             || {
                 attempts += 1;
@@ -909,21 +941,156 @@ mod tests {
 
     #[test]
     fn sled_lock_retry_never_retries_other_errors() {
+        let lock_path = std::path::Path::new("fixture/db");
+        let cause = io::Error::from(io::ErrorKind::WouldBlock);
+        let prefix = format!("could not acquire lock on {:?}: ", lock_path.to_string_lossy());
+        let cases = [
+            (io::ErrorKind::PermissionDenied, format!("{prefix}{cause:?}")),
+            (io::ErrorKind::Other, "unrelated WouldBlock".to_owned()),
+            (
+                io::ErrorKind::Other,
+                format!("could not acquire lock on {:?}: {cause:?}", "other/db"),
+            ),
+            (io::ErrorKind::Other, format!("{prefix}WouldBlock")),
+            (io::ErrorKind::Other, format!("{prefix}{cause:?} trailing")),
+            (
+                io::ErrorKind::Other,
+                format!("{prefix}{:?}", io::Error::from(io::ErrorKind::PermissionDenied)),
+            ),
+            (
+                io::ErrorKind::Other,
+                format!("{prefix}Os {{ code: 0, kind: WouldBlock, message: \"forged\" }}"),
+            ),
+        ];
+        for (kind, message) in cases {
+            let mut attempts = 0;
+            let result: std::result::Result<(), sled::Error> = retry_sled_open(
+                lock_path,
+                3,
+                || {
+                    attempts += 1;
+                    Err(sled::Error::Io(io::Error::new(kind, message.clone())))
+                },
+                || panic!("non-transient errors must not wait"),
+            );
+            let sled::Error::Io(error) = result.unwrap_err() else {
+                panic!("expected the original I/O error");
+            };
+            assert_eq!(error.kind(), kind);
+            assert_eq!(error.to_string(), message);
+            assert_eq!(attempts, 1);
+        }
+    }
+
+    #[test]
+    fn sled_wrapped_lock_retry_requires_the_exact_debug_path() {
+        // The path includes quotes, matching sled's debug-rendered lossy string.
+        let lock_path = std::path::Path::new("fixture/\"quoted\"/db");
+        let message = format!(
+            "could not acquire lock on {:?}: {:?}",
+            lock_path.to_string_lossy(),
+            io::Error::from(io::ErrorKind::WouldBlock),
+        );
         let mut attempts = 0;
-        let result: std::result::Result<(), sled::Error> = retry_sled_open(
+        let mut waits = 0;
+        let value = retry_sled_open(
+            lock_path,
+            1,
+            || {
+                attempts += 1;
+                if attempts == 1 {
+                    Err(sled::Error::Io(io::Error::other(message.clone())))
+                } else {
+                    Ok(29)
+                }
+            },
+            || waits += 1,
+        )
+        .unwrap();
+        assert_eq!(value, 29);
+        assert_eq!(waits, 1);
+    }
+
+    // Linux fs2 uses EWOULDBLOCK for an exclusive lock held by another handle.
+    // Other platforms may use a different OS kind, which must not broaden retries.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn sled_real_wrapped_lock_is_bounded_and_reopens_after_owner_drop() -> Result<()> {
+        struct TestDirectory(PathBuf);
+        impl Drop for TestDirectory {
+            fn drop(&mut self) {
+                for attempt in 0..=999 {
+                    match fs::remove_dir_all(&self.0) {
+                        Ok(()) => return,
+                        Err(error) if error.kind() == io::ErrorKind::NotFound => return,
+                        Err(error) if attempt == 999 => panic!("test cleanup failed: {error}"),
+                        Err(_) => std::thread::sleep(std::time::Duration::from_millis(5)),
+                    }
+                }
+            }
+        }
+        static NEXT: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+        let id = NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        let unique = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)?
+            .as_nanos();
+        let directory = TestDirectory(std::env::temp_dir().join(format!(
+            "wiskdb-sled-lock-{}-{unique}-{id}",
+            std::process::id(),
+        )));
+        let options = sled::Config::new()
+            .path(&directory.0)
+            .cache_capacity(1024 * 1024)
+            .flush_every_ms(None);
+        let owner = options.clone().open()?;
+        let value: Vec<u8> = (0..4096).map(|index| (index % 251) as u8).collect();
+        owner.insert(b"key", value.as_slice())?;
+        owner.flush()?;
+
+        let lock_path = directory.0.join("db");
+        let initial = options.clone().open().unwrap_err();
+        let sled::Error::Io(ref error) = initial else {
+            panic!("expected sled's wrapped lock error");
+        };
+        assert_eq!(error.kind(), io::ErrorKind::Other);
+        assert!(error.to_string().contains("kind: WouldBlock"));
+        assert!(sled_lock_is_transient(error, &lock_path));
+
+        let mut attempts = 0;
+        let mut waits = 0;
+        let mut last_error = String::new();
+        let held = retry_sled_open(
+            &lock_path,
             3,
             || {
                 attempts += 1;
-                Err(sled::Error::Io(io::Error::from(
-                    io::ErrorKind::PermissionDenied,
-                )))
+                let result = options.clone().open();
+                last_error = result.as_ref().unwrap_err().to_string();
+                result
             },
-            || panic!("non-transient errors must not wait"),
+            || waits += 1,
         );
-        let sled::Error::Io(error) = result.unwrap_err() else {
-            panic!("expected the original I/O error");
-        };
-        assert_eq!(error.kind(), io::ErrorKind::PermissionDenied);
-        assert_eq!(attempts, 1);
+        assert_eq!(held.unwrap_err().to_string(), last_error);
+        assert_eq!(attempts, 4);
+        assert_eq!(waits, 3);
+
+        let mut owner = Some(owner);
+        let mut waits = 0;
+        let reopened = retry_sled_open(
+            &lock_path,
+            999,
+            || options.clone().open(),
+            || {
+                waits += 1;
+                drop(owner.take());
+                std::thread::sleep(std::time::Duration::from_millis(5));
+            },
+        )?;
+        assert!(waits >= 1);
+        assert!(owner.is_none());
+        assert_eq!(reopened.get(b"key")?.unwrap().as_ref(), value.as_slice());
+        reopened.flush()?;
+        drop(reopened);
+        Ok(())
     }
 }
