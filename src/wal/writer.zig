@@ -612,8 +612,8 @@ const VectorWriteProbe = struct {
 
 test "writer: small append paths preserve exact bytes and borrow POSIX payloads" {
     const io = Io{ .backend = std.testing.io };
-    const combined_limit = 8192 - 2 * frame_header_len - 8;
-    const plain_limit = 8192 - frame_header_len;
+    const combined_limit: usize = 8192 - 2 * frame_header_len - 8;
+    const plain_limit: usize = 8192 - frame_header_len;
     for ([_]usize{ 1, 4096, combined_limit, combined_limit + 1, plain_limit, plain_limit + 1 }) |len| {
         for ([_]bool{ false, true }) |synced| {
             var tmp = std.testing.tmpDir(.{});

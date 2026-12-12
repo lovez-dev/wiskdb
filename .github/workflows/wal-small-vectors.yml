@@ -49,12 +49,12 @@ jobs:
           mkdir -p out/wal-small-vectors
           git rev-parse HEAD > out/wal-small-vectors/commit.txt
           git status --porcelain > out/wal-small-vectors/worktree.txt
-          sha256sum src/wal/writer.zig > out/wal-small-vectors/source-before.sha256
+          sha256sum src/wal/writer.zig src/write.zig > out/wal-small-vectors/source-before.sha256
           zig version > out/wal-small-vectors/zig-version.txt
         shell: bash
       - name: Format candidate sources remotely
         run: |
-          zig fmt src/wal/writer.zig
+          zig fmt src/wal/writer.zig src/write.zig
           git diff > out/wal-small-vectors/format.patch
         shell: bash
       - name: Format, test, and build examples
@@ -69,7 +69,7 @@ jobs:
       - name: Verify source remained unchanged
         if: always()
         run: |
-          sha256sum src/wal/writer.zig > out/wal-small-vectors/source-after.sha256
+          sha256sum src/wal/writer.zig src/write.zig > out/wal-small-vectors/source-after.sha256
           git diff --stat > out/wal-small-vectors/source-diff.txt
           git diff --check
           diff -u out/wal-small-vectors/source-before.sha256 out/wal-small-vectors/source-after.sha256

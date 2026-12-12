@@ -994,6 +994,89 @@ fn expectLaterVectorFailure(canceled: bool) !void {
     try reopened.put("after-recovery", "accepted");
 }
 
+const SmallWriteFailureProbe = struct {
+    fn partial(
+        raw: ?*anyopaque,
+        file: @import("io/io.zig").File,
+        header: []const u8,
+        buffers: []const []const u8,
+        splat: usize,
+        offset: u64,
+        canceled: bool,
+    ) @import("io/io.zig").File.WritePositionalError!usize {
+        if (buffers.len > 0) {
+            const first = buffers[0];
+            // The selected 4 KiB value encodes to a 4156-byte batch. Intercept
+            // only that FULL frame, including Windows' contiguous record.
+            if (first.len >= wf.frame_header_len and
+                std.mem.eql(u8, first[0..4], wf.magic) and
+                first[4] == @backingInt(wf.FrameType.full) and
+                coding.getU16(first[5..7]) == 4156)
+            {
+                try file.writePositionalAll(std.testing.io, first[0..1], offset);
+                return 1;
+            }
+            // The retry begins one byte into the frame's magic, before payload.
+            if (first.len >= wf.frame_header_len - 1 and
+                std.mem.eql(u8, first[0..3], wf.magic[1..]) and
+                first[3] == @backingInt(wf.FrameType.full))
+            {
+                return if (canceled) error.Canceled else error.InputOutput;
+            }
+        }
+        return BatchWriteProbe.complete(raw, file, header, buffers, splat, offset);
+    }
+
+    fn fail(raw: ?*anyopaque, file: @import("io/io.zig").File, header: []const u8, buffers: []const []const u8, splat: usize, offset: u64) @import("io/io.zig").File.WritePositionalError!usize {
+        return partial(raw, file, header, buffers, splat, offset, false);
+    }
+
+    fn cancel(raw: ?*anyopaque, file: @import("io/io.zig").File, header: []const u8, buffers: []const []const u8, splat: usize, offset: u64) @import("io/io.zig").File.WritePositionalError!usize {
+        return partial(raw, file, header, buffers, splat, offset, true);
+    }
+};
+
+test "synchronous WAL: small partial write errors and cancellation latch and recover" {
+    for ([_]bool{ false, true }) |canceled| {
+        var tmp = std.testing.tmpDir(.{ .iterate = true });
+        defer tmp.cleanup();
+        var vtable = std.testing.io.vtable.*;
+        vtable.fileWritePositional = if (canceled) SmallWriteFailureProbe.cancel else SmallWriteFailureProbe.fail;
+        const io = Io{ .backend = .{ .userdata = std.testing.io.userdata, .vtable = &vtable } };
+        var db = try Db.open(std.testing.allocator, io, tmp.dir, .{
+            .durability = .sync,
+            .automatic_gc = false,
+        });
+        defer db.deinit();
+        try db.put("confirmed", "old-value");
+        db.worker.waitIdle();
+        const before = db.wal.end;
+        const sequence = db.last_seq.load(.acquire);
+        const durable = db.durable_seq.load(.acquire);
+        const value: [4096]u8 = @splat('f');
+        const result = db.put("failed-small-payload", &value);
+        try std.testing.expectError(if (canceled) error.Canceled else error.InputOutput, result);
+        try std.testing.expectEqual(before, db.wal.end);
+        try std.testing.expectEqual(sequence, db.last_seq.load(.acquire));
+        try std.testing.expectEqual(durable, db.durable_seq.load(.acquire));
+        try std.testing.expectEqual(error.WriteFailed, db.background_error.?);
+        try std.testing.expect((try db.get("failed-small-payload")) == null);
+        try std.testing.expectError(error.WriteFailed, db.put("later", "blocked"));
+        try std.testing.expectError(error.WriteFailed, db.close());
+        var reopened = try Db.open(std.testing.allocator, .{ .backend = std.testing.io }, tmp.dir, .{
+            .durability = .sync,
+            .automatic_gc = false,
+        });
+        defer reopened.deinit();
+        const confirmed = (try reopened.get("confirmed")) orelse return error.TestUnexpectedResult;
+        defer std.testing.allocator.free(confirmed);
+        try std.testing.expectEqualStrings("old-value", confirmed);
+        try std.testing.expect((try reopened.get("failed-small-payload")) == null);
+        try std.testing.expect((try reopened.get("later")) == null);
+        try reopened.put("after-recovery", "accepted");
+    }
+}
+
 test "synchronous WAL: second vector group failure retains confirmed data on reopen" {
     try expectLaterVectorFailure(false);
 }
