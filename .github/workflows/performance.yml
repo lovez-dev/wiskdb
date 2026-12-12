@@ -1,66 +1,74 @@
-name: Performance
+name: Scan head decode exact-base seven-pair A/B
 
 on:
-  push:
-    branches: [main]
-  pull_request:
   workflow_dispatch:
 
 permissions:
   contents: read
+  actions: read
 
 concurrency:
-  group: performance-${{ github.ref }}
-  cancel-in-progress: true
+  group: scan-head-ab-${{ github.ref }}
+  cancel-in-progress: false
 
 jobs:
-  compare:
-    name: Matched Rust KV performance
+  diagnostic:
     runs-on: ubuntu-24.04
     timeout-minutes: 60
     steps:
-      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
-      - uses: mlugg/setup-zig@d1434d08867e3ee9daa34448df10607b98908d29 # v2
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
+        with:
+          fetch-depth: 0
+      - name: Require six exact-candidate correctness jobs
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          mkdir -p out/scan-head-ab
+          gh run view 49000680943 --repo lovez-dev/wiskdb --json status,conclusion,headSha,jobs,url > out/scan-head-ab/correctness-gate.json
+          python3 - <<'PY'
+          import json
+          from pathlib import Path
+          run = json.loads(Path('out/scan-head-ab/correctness-gate.json').read_text())
+          assert run['headSha'] == 'ae11642811f603195fecf9cadf193f3292c0135a'
+          assert run['status'] == 'completed' and run['conclusion'] == 'success'
+          expected = {'ubuntu-24.04 (debug)', 'ubuntu-24.04 (safe)', 'ubuntu-24.04-arm (debug)', 'macos-15 (debug)', 'windows-2025 (debug)', 'windows-2025 (safe)'}
+          assert {job['name'] for job in run['jobs']} == expected
+          assert all(job['status'] == 'completed' and job['conclusion'] == 'success' for job in run['jobs'])
+          PY
+      - uses: mlugg/setup-zig@d1434d08867e3ee9daa34448df10607b98908d29
         with:
           version: 0.17.1
-      - name: Select Rust toolchain
-        run: rustup default stable
-      - name: Record compilers
+      - name: Build and validate both exact production trees before timing
         run: |
-          zig version
-          rustc --version --verbose
-          cargo --version
-      - name: Build optimized Zig benchmark
-        run: zig build bench -Doptimize=fast
-      - name: Test Zig benchmark validation
-        run: zig build test-bench -Doptimize=safe
-      - name: Check Rust formatting
-        run: cargo fmt --manifest-path benchmarks/rust/Cargo.toml --check
-      - name: Build Rust comparators
-        run: cargo build --release --locked --manifest-path benchmarks/rust/Cargo.toml
-      - name: Test Rust benchmark validation
-        run: cargo test --release --locked --manifest-path benchmarks/rust/Cargo.toml
-      - name: Run benchmark harness tests
-        run: python3 -m unittest discover -s scripts -p 'test_benchmark.py'
-      - name: Compare every workload against the fastest measured Rust engine
-        run: python3 scripts/benchmark.py
-      - name: Publish comparison table
+          git worktree add ../scan-head-base 3764db60620deb84de5c6d4afab85bc6e6c7508b
+          git diff 3764db60620deb84de5c6d4afab85bc6e6c7508b -- src build.zig build.zig.zon > out/scan-head-ab/source.diff
+          git diff --name-only 3764db60620deb84de5c6d4afab85bc6e6c7508b -- src build.zig build.zig.zon > out/scan-head-ab/source-files.txt
+          test "$(wc -l < out/scan-head-ab/source-files.txt)" -eq 1
+          git diff --exit-code ae11642811f603195fecf9cadf193f3292c0135a -- src build.zig build.zig.zon
+          git diff --exit-code 3764db60620deb84de5c6d4afab85bc6e6c7508b -- benchmarks scripts/benchmark.py build.zig build.zig.zon
+          sha256sum src/scan_view.zig > out/scan-head-ab/candidate-sources.sha256
+          zig version > out/scan-head-ab/zig-version.txt
+          zig build test-bench -Doptimize=safe -j2 --summary all > out/scan-head-ab/candidate-selftest.log 2>&1
+          zig build bench -Doptimize=fast -j2 --summary all > out/scan-head-ab/candidate-build.log 2>&1
+          cp zig-out/bin/wiskdb-bench out/scan-head-ab/candidate
+          cd ../scan-head-base
+          zig build test-bench -Doptimize=safe -j2 --summary all > "$GITHUB_WORKSPACE/out/scan-head-ab/baseline-selftest.log" 2>&1
+          zig build bench -Doptimize=fast -j2 --summary all > "$GITHUB_WORKSPACE/out/scan-head-ab/baseline-build.log" 2>&1
+          cd "$GITHUB_WORKSPACE"
+          cp ../scan-head-base/zig-out/bin/wiskdb-bench out/scan-head-ab/baseline
+      - name: Execute seven balanced pairs and all original stages sequentially
+        run: python3 scripts/scan_head_ab.py
+      - name: Publish diagnostic summary
         if: always()
         run: |
-          if [ -f out/benchmarks/summary.md ]; then
-            cat out/benchmarks/summary.md >> "$GITHUB_STEP_SUMMARY"
+          if [ -f out/scan-head-ab/summary.md ]; then
+            cat out/scan-head-ab/summary.md >> "$GITHUB_STEP_SUMMARY"
           fi
-      - name: Retain raw benchmark evidence
+      - name: Preserve complete diagnostic evidence
         if: always()
-        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
         with:
-          name: kv-performance-${{ github.sha }}
-          path: |
-            out/benchmarks/environment.json
-            out/benchmarks/processes.jsonl
-            out/benchmarks/measurements.jsonl
-            out/benchmarks/summary.json
-            out/benchmarks/summary.md
-            benchmarks/rust/Cargo.lock
+          name: scan-head-ab-${{ github.sha }}
+          path: out/scan-head-ab
           retention-days: 14
-          if-no-files-found: warn
+          if-no-files-found: error
