@@ -11,8 +11,9 @@ const disk = @import("../io/io.zig");
 const coding = @import("../util/coding.zig");
 const Target = @import("../util/read_target.zig").Target;
 
-pub const vlog_page_bytes = 65536;
-const vlog_page_bitmap_bytes = 1024;
+pub const vlog_page_bytes = 16 * 1024;
+// One validation bit per aligned record start, included in the shared budget.
+const vlog_page_bitmap_bytes = vlog_page_bytes / vlog_format.entry_align / 8;
 pub const vlog_page_allocation_bytes = vlog_page_bytes + vlog_page_bitmap_bytes;
 const vlog_page_namespace: u64 = 1 << 63;
 

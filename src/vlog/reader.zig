@@ -41,7 +41,7 @@ pub const Reader = struct {
     validation_checks: if (@import("builtin").is_test) std.atomic.Value(usize) else void =
         if (@import("builtin").is_test) .init(0) else {},
 
-    const page_bytes = 64 * 1024;
+    const page_bytes = @import("../cache/block_cache.zig").vlog_page_bytes;
     const page_namespace: u64 = 1 << 63;
 
     pub fn open(
@@ -962,7 +962,18 @@ test "reader pages: disabled low reuse permits only bounded contiguous streaks" 
     try std.testing.expectEqual(@as(usize, 1024), holder.data.page_lookups.load(.monotonic));
     cache.invalidateFile(94);
 
+    var expected_lookups: usize = 0;
+    var expected_hits: usize = 0;
+    var previous_page: ?u64 = null;
     for (offsets[0..64], 0..) |offset, i| {
+        const page_offset = offset & ~@as(u64, Reader.page_bytes - 1);
+        const start: usize = @intCast(offset - page_offset);
+        const record_len = entry.header_len + 3 + payload.len + entry.crc_len;
+        if (i >= 7 and record_len <= Reader.page_bytes - start) {
+            expected_lookups += 1;
+            if (previous_page == page_offset) expected_hits += 1;
+            previous_page = page_offset;
+        }
         try std.testing.expectEqualSlices(u8, &payload, try holder.data.readValueTo(
             offset,
             "key",
@@ -978,8 +989,9 @@ test "reader pages: disabled low reuse permits only bounded contiguous streaks" 
     try std.testing.expect(holder.data.page_disabled.load(.monotonic));
     // Crossing records stay in the streak, leaving at most the page-crossing
     // records themselves on the exact-read path after the initial seven reads.
-    try std.testing.expect(holder.data.page_lookups.load(.monotonic) >= 1024 + 50);
-    try std.testing.expect(holder.data.page_hits.load(.monotonic) >= 45);
+    try std.testing.expect(expected_lookups > 0 and expected_hits > 0);
+    try std.testing.expectEqual(1024 + expected_lookups, holder.data.page_lookups.load(.monotonic));
+    try std.testing.expectEqual(expected_hits, holder.data.page_hits.load(.monotonic));
     const after_sequential = holder.data.page_lookups.load(.monotonic);
     for (0..64) |i| {
         _ = try holder.data.readValueTo(
@@ -1005,21 +1017,22 @@ test "reader pages: sequential exception retains validation and allocation failu
     for (0..32) |i| _ = try w.append(io, i, 0, "key", &payload, null);
     const holder = try Reader.open(a, tmp.dir, io, 95);
     defer holder.release();
-    const offset = entry.entryTotal(3, payload.len) * 7;
+    const offset = entry.entryTotal(3, payload.len);
     const key = @import("../cache/block_cache.zig").Key{
         .file_id = 95,
-        .offset = Reader.page_namespace,
+        .offset = Reader.page_namespace | (offset & ~@as(u64, Reader.page_bytes - 1)),
     };
     const Damage = enum { header_crc, lengths, payload_crc, key, none };
     for (std.enums.values(Damage)) |damage| {
         var cache = BlockCache.init(a, io, 1 << 20);
         defer cache.deinit();
         var page: [Reader.page_bytes]u8 = undefined;
-        try disk.preadAll(w.file, io, &page, 0);
-        const start: usize = @intCast(offset);
+        const page_offset = offset & ~@as(u64, Reader.page_bytes - 1);
+        try disk.preadAll(w.file, io, &page, page_offset);
+        const start: usize = @intCast(offset - page_offset);
         switch (damage) {
             .header_crc => page[start + 32] ^= 1,
-            .lengths => entry.encodeHeader(page[start..][0..entry.header_len], 7, 0, 4, 4095),
+            .lengths => entry.encodeHeader(page[start..][0..entry.header_len], 1, 0, 4, 4095),
             .payload_crc => page[start + entry.header_len + 3] ^= 1,
             .key, .none => {},
         }
@@ -1107,7 +1120,8 @@ test "reader pages: neighboring records share reads and appends retain the recor
     faults.read.arm(holder.data.file.handle, std.math.maxInt(usize));
     defer faults.read.disarm();
     var output: [payload.len]u8 = undefined;
-    for (offsets[0..15]) |offset| {
+    const first_crossing = Reader.page_bytes / entry.entryTotal(3, payload.len);
+    for (offsets[0..first_crossing]) |offset| {
         try std.testing.expectEqualSlices(u8, &payload, try holder.data.readValueTo(
             offset,
             "key",
@@ -1124,7 +1138,14 @@ test "reader pages: neighboring records share reads and appends retain the recor
     );
 
     // The crossing record falls back to its exact extent; the tail was never cached.
-    _ = try holder.data.readValueTo(offsets[15], "key", payload.len, .{ .buffer = &output }, &cache, 8192);
+    _ = try holder.data.readValueTo(
+        offsets[first_crossing],
+        "key",
+        payload.len,
+        .{ .buffer = &output },
+        &cache,
+        8192,
+    );
     const appended = try w.append(io, 41, 0, "key", &payload, null);
     _ = try holder.data.readValueTo(appended.offset, "key", payload.len, .{ .buffer = &output }, &cache, 8192);
     try std.testing.expectEqual(@as(usize, 3), faults.read.callCount());
