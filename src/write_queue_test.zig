@@ -380,3 +380,70 @@ test "write queue: bounded draining preserves each caller's own result and stack
     }
     try std.testing.expect(observed_drain);
 }
+
+test "write queue: solitary requests complete without consulting the drain clock" {
+    const ClockObserver = struct {
+        resolution_calls: usize = 0,
+        now_calls: usize = 0,
+        perform_calls: usize = 0,
+        fail: bool = false,
+
+        fn resolution(
+            raw: ?*anyopaque,
+            _: std.Io.Clock,
+        ) std.Io.Clock.ResolutionError!std.Io.Duration {
+            const self: *@This() = @ptrCast(@alignCast(raw.?));
+            self.resolution_calls += 1;
+            return .fromNanoseconds(1);
+        }
+
+        fn now(raw: ?*anyopaque, _: std.Io.Clock) std.Io.Timestamp {
+            const self: *@This() = @ptrCast(@alignCast(raw.?));
+            self.now_calls += 1;
+            return .{ .nanoseconds = 0 };
+        }
+
+        fn perform(self: *@This(), _: []const Op, _: ?[]const u32) !void {
+            self.perform_calls += 1;
+            if (self.fail) return error.InjectedWriteFailure;
+        }
+    };
+
+    var tmp = std.testing.tmpDir(.{ .iterate = true });
+    defer tmp.cleanup();
+    var db = try Db.open(
+        std.testing.allocator,
+        Io{ .backend = std.testing.io },
+        tmp.dir,
+        .{ .durability = .async, .automatic_gc = false },
+    );
+    defer db.deinit();
+
+    var observer = ClockObserver{};
+    var vtable = std.testing.io.vtable.*;
+    vtable.clockResolution = ClockObserver.resolution;
+    vtable.now = ClockObserver.now;
+    const original_io = db.io;
+    // No waiting or disk I/O occurs in this synchronous submit callback. Restore
+    // the real backend before closing the database and its filesystem handles.
+    db.io.backend = .{ .userdata = &observer, .vtable = &vtable };
+    defer db.io = original_io;
+
+    const ops = [_]Op{.{ .put = .{ .key = "key", .value = "value" } }};
+    try @import("write_queue.zig").submit(&db, &ops, &observer, ClockObserver.perform);
+    observer.fail = true;
+    try std.testing.expectError(
+        error.InjectedWriteFailure,
+        @import("write_queue.zig").submit(&db, &ops, &observer, ClockObserver.perform),
+    );
+
+    try std.testing.expectEqual(@as(usize, 2), observer.perform_calls);
+    try std.testing.expectEqual(@as(usize, 0), observer.resolution_calls);
+    try std.testing.expectEqual(@as(usize, 0), observer.now_calls);
+    const stats = db.writeStats();
+    try std.testing.expectEqual(@as(u64, 2), stats.requests);
+    try std.testing.expectEqual(@as(u64, 2), stats.groups);
+    try std.testing.expectEqual(@as(u64, 0), stats.drained_groups);
+    try std.testing.expectEqual(@as(u64, 0), stats.handoffs);
+    try std.testing.expect(db.write_queue.head == null and !db.write_queue.active);
+}

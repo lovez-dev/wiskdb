@@ -186,20 +186,21 @@ pub fn submit(
         // group can take longer. Large heads, explicit batches
         // and failures keep immediate handoff.
         const small = eligible and bytes <= 16 * 1024 and db.options.durability != .sync;
-        if (groups == 1 and small) {
-            // Preserve immediate handoff when this backend cannot provide a clock.
-            const resolution = std.Io.Clock.awake.resolution(db.io.backend) catch
-                std.Io.Duration.zero;
-            if (resolution.nanoseconds > 0) {
-                drain_start = std.Io.Clock.awake.now(db.io.backend);
-            }
-        }
         if (small and failure == null and groups < 4 and
             processed < db.options.write_group_max_requests)
         {
             if (queue.head) |next| {
                 const next_bytes = if (next.ops.len == 1) groupBytes(next.ops[0]) else null;
                 if (next_bytes != null and next_bytes.? <= 4096) {
+                    if (groups == 1) {
+                        // Query the clock only when another group can actually drain.
+                        // An unavailable clock preserves immediate handoff.
+                        const resolution = std.Io.Clock.awake.resolution(db.io.backend) catch
+                            std.Io.Duration.zero;
+                        if (resolution.nanoseconds > 0) {
+                            drain_start = std.Io.Clock.awake.now(db.io.backend);
+                        }
+                    }
                     if (drain_start) |start| {
                         if (start.untilNow(db.io.backend, .awake).nanoseconds <
                             50 * std.time.ns_per_us)
