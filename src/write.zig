@@ -1531,7 +1531,7 @@ test "full-value WAL: rotation persists old files and protects real runtime poin
     var db = try Db.open(allocator, io, tmp.dir, .{
         .durability = .sync,
         .automatic_gc = false,
-        .vlog_file_size = @import("vlog/manager.zig").min_file_size,
+        .vlog_file_size = 2 * replay.replay_buf_len,
     });
     defer db.deinit();
     const large = try allocator.alloc(u8, @intCast(db.options.vlog_file_size - 100));
@@ -1591,7 +1591,7 @@ test "full-value WAL: failed old-file barrier prevents rotation and batch public
     var db = try Db.open(allocator, io, tmp.dir, .{
         .durability = .sync,
         .automatic_gc = false,
-        .vlog_file_size = @import("vlog/manager.zig").min_file_size,
+        .vlog_file_size = 2 * replay.replay_buf_len,
     });
     defer db.deinit();
     const confirmed: [4096]u8 = @splat('c');
