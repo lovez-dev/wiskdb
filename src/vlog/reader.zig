@@ -232,19 +232,12 @@ pub const Reader = struct {
 
         var record: [8192]u8 = undefined;
         if (record_len <= record.len) {
-            const bytes = record[0..record_len];
-            disk.preadAll(self.file, self.io, bytes, offset) catch |err| switch (err) {
-                error.UnexpectedEof => return error.VLogCorrupted,
-                else => return err,
-            };
-            // A complete read proves the record extent, without a separate
-            // header preflight or stat. No result storage exists before CRCs,
-            // exact lengths and key identity have all been checked.
             if (cache_enabled and cache.?.canStore(cache_key, record_len)) {
                 self.noteValidation();
-                const cached = cache.?.insertVerifiedVlogCopyExpected(
+                const cached = cache.?.loadVerifiedVlogRecord(
                     cache_key,
-                    bytes,
+                    self.file,
+                    self.io,
                     expected_key,
                     value_len,
                 ) catch |err| switch (err) {
@@ -257,6 +250,13 @@ pub const Reader = struct {
                     return target.copy(pinned.value());
                 }
             }
+            // Allocation or admission failure retains the bounded stack path.
+            // A complete read proves the extent before any result allocation.
+            const bytes = record[0..record_len];
+            disk.preadAll(self.file, self.io, bytes, offset) catch |err| switch (err) {
+                error.UnexpectedEof => return error.VLogCorrupted,
+                else => return err,
+            };
             const value = try self.validatedValue(bytes, expected_key, value_len);
             return target.copy(value);
         }
@@ -1262,6 +1262,65 @@ test "reader adaptive pages: both geometries validate identity corruption crossi
         ));
     }
 }
+test "reader direct record: output ownership and failed admission preserve exact reads" {
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const a = std.testing.allocator;
+    var faults: disk.TestFaults = .{};
+    const io = Io{ .backend = std.testing.io, .test_faults = &faults };
+    var writer = try @import("writer.zig").Writer.create(tmp.dir, io, 114, 1 << 20);
+    defer writer.close(io);
+    const pointer = try writer.append(io, 7, 0, "key", "value", null);
+    const holder = try Reader.open(a, tmp.dir, io, 114);
+    defer holder.release();
+    const key = @import("../cache/block_cache.zig").Key{ .file_id = 114, .offset = pointer.offset };
+    var cache = BlockCache.init(a, io, 1024);
+    defer cache.deinit();
+    const output = try holder.data.readValueTo(
+        pointer.offset, "key", 5, .{ .allocator = a }, &cache, 8192,
+    );
+    defer a.free(output);
+    var cached = cache.acquireVlog(key, null).?;
+    try std.testing.expect(output.ptr != cached.verified.value().ptr);
+    cached.release();
+    cache.invalidateFile(114);
+    try std.testing.expectEqual(@as(usize, 0), cache.stats().bytes);
+    try std.testing.expectEqualStrings("value", output);
+
+    // An output allocation failure must release the newly admitted record pin.
+    var output_oom = std.testing.FailingAllocator.init(a, .{ .fail_index = 0 });
+    try std.testing.expectError(error.OutOfMemory, holder.data.readValueTo(
+        pointer.offset, "key", 5, .{ .allocator = output_oom.allocator() }, &cache, 8192,
+    ));
+    cache.invalidateFile(114);
+    try std.testing.expectEqual(@as(usize, 0), cache.stats().bytes);
+
+    // Exercise private data, Entry, and index allocation failures. The requested
+    // record remains readable through the original stack-buffer fallback.
+    for (0..4) |fail_index| {
+        var failing = std.testing.FailingAllocator.init(a, .{ .fail_index = fail_index });
+        var limited = BlockCache.init(failing.allocator(), io, 1024);
+        defer limited.deinit();
+        var buffer: [5]u8 = undefined;
+        try std.testing.expectEqualStrings("value", try holder.data.readValueTo(
+            pointer.offset, "key", 5, .{ .buffer = &buffer }, &limited, 8192,
+        ));
+        limited.invalidateFile(114);
+        try std.testing.expectEqual(@as(usize, 0), limited.stats().bytes);
+    }
+    faults.read.arm(holder.data.file.handle, 0);
+    try std.testing.expectError(error.InputOutput, holder.data.readValueTo(
+        pointer.offset, "key", 5, .{ .allocator = a }, &cache, 8192,
+    ));
+    faults.read.disarm();
+    try std.testing.expect(cache.acquireVlog(key, null) == null);
+    try writer.file.setLength(io.backend, pointer.offset + entry.header_len + 3);
+    try std.testing.expectError(error.VLogCorrupted, holder.data.readValueTo(
+        pointer.offset, "key", 5, .{ .allocator = a }, &cache, 8192,
+    ));
+    try std.testing.expectEqual(@as(usize, 0), cache.stats().bytes);
+}
+
 test "reader verified cache: trusted hits skip CRC but raw records and pages revalidate" {
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();

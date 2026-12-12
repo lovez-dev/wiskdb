@@ -1270,6 +1270,91 @@ test "block cache verified: domains isolate raw bytes and preserve duplicate win
     try std.testing.expectEqual(@as(usize, 0), cache.stats().bytes);
 }
 
+test "block cache direct VLog load: disk validation precedes duplicate winner selection" {
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const a = std.testing.allocator;
+    var faults: disk.TestFaults = .{};
+    const io = Io{ .backend = std.testing.io, .test_faults = &faults };
+    const file = try tmp.dir.createFile(io.backend, "record", .{ .read = true });
+    defer file.close(io.backend);
+    var storage: [128]u8 = undefined;
+    const record = testVlogRecord(3, "key", "value", &storage);
+    try disk.pwriteAll(file, io, record, 0);
+    var cache = BlockCache.init(a, io, 1024);
+    defer cache.deinit();
+    const key = Key{ .file_id = 10, .offset = 0 };
+    // Model a competing admission after the caller's miss. Its metadata must
+    // win, but it cannot bypass this loader's real file read and validation.
+    var winner = try cache.insertVerifiedVlogCopy(key, record);
+    defer winner.release();
+    var duplicate = (try cache.loadVerifiedVlogRecord(key, file, io, "key", 5)).?;
+    try std.testing.expectEqual(winner.pin, duplicate.pin);
+    duplicate.release();
+    faults.read.arm(file.handle, 0);
+    try std.testing.expectError(error.InputOutput,
+        cache.loadVerifiedVlogRecord(key, file, io, "key", 5));
+    faults.read.disarm();
+    try disk.pwriteAll(file, io, "!", vlog_format.header_len + 3);
+    try std.testing.expectError(error.VLogCorrupted,
+        cache.loadVerifiedVlogRecord(key, file, io, "key", 5));
+    try disk.pwriteAll(file, io, record, 0);
+    try file.setLength(io.backend, record.len - 1);
+    try std.testing.expectError(error.VLogCorrupted,
+        cache.loadVerifiedVlogRecord(key, file, io, "key", 5));
+    try file.setLength(io.backend, record.len);
+    try disk.pwriteAll(file, io, record, 0);
+    try std.testing.expectError(error.VLogCorrupted,
+        cache.loadVerifiedVlogRecord(key, file, io, "bad", 5));
+    try std.testing.expectError(error.VLogCorrupted,
+        cache.loadVerifiedVlogRecord(key, file, io, "key", 4));
+    try std.testing.expectEqual(@as(usize, record.len), cache.stats().bytes);
+
+    var other_storage: [128]u8 = undefined;
+    const other = testVlogRecord(4, "bad", "value", &other_storage);
+    // Valid disk bytes cannot make an incompatible duplicate winner acceptable.
+    const second = Key{ .file_id = 11, .offset = 0 };
+    var mismatched = try cache.insertVerifiedVlogCopy(second, other);
+    mismatched.release();
+    try std.testing.expectError(error.VLogCorrupted,
+        cache.loadVerifiedVlogRecord(second, file, io, "key", 5));
+    cache.invalidateFile(11);
+    try std.testing.expect(cache.acquireVlog(second, null) == null);
+}
+
+test "block cache direct VLog load: budget and allocation failures never retain candidates" {
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const a = std.testing.allocator;
+    const io = Io{ .backend = std.testing.io };
+    const file = try tmp.dir.createFile(io.backend, "record", .{ .read = true });
+    defer file.close(io.backend);
+    var storage: [128]u8 = undefined;
+    const record = testVlogRecord(1, "key", "value", &storage);
+    try disk.pwriteAll(file, io, record, 0);
+    const key = Key{ .file_id = 10, .offset = 0 };
+    for (0..4) |fail_index| {
+        var failing = std.testing.FailingAllocator.init(a, .{ .fail_index = fail_index });
+        var cache = BlockCache.init(failing.allocator(), io, 1024);
+        defer cache.deinit();
+        if (cache.loadVerifiedVlogRecord(key, file, io, "key", 5)) |loaded| {
+            var held = loaded.?;
+            try std.testing.expectEqualStrings("value", held.value());
+            held.release();
+            cache.invalidateFile(10);
+        } else |err| {
+            try std.testing.expectEqual(error.OutOfMemory, err);
+            try std.testing.expect(cache.acquireVlog(key, null) == null);
+        }
+        try std.testing.expectEqual(@as(usize, 0), cache.stats().bytes);
+    }
+    var failing = std.testing.FailingAllocator.init(a, .{ .fail_index = 0 });
+    var too_small = BlockCache.init(failing.allocator(), io, record.len - 1);
+    defer too_small.deinit();
+    try std.testing.expect((try too_small.loadVerifiedVlogRecord(key, file, io, "key", 5)) == null);
+    try std.testing.expect(!failing.has_induced_failure);
+}
+
 test "block cache verified: malformed admission precedes allocation and OOM cleans up" {
     const a = std.testing.allocator;
     var storage: [128]u8 = undefined;
@@ -1998,6 +2083,61 @@ pub const BlockCache = struct {
             .allocation = owned.allocation,
             .allocator = owned.allocator,
         }, null));
+    }
+
+    /// Read one bounded record directly into private unpublished storage. A miss
+    /// caller must have tried the normal cache lookup first. Never consult an
+    /// existing winner before reading and validating the requested file bytes:
+    /// a concurrent admission must not hide a failed or corrupt disk read.
+    /// Null means the record cannot fit this shard or exceeds the small-read bound.
+    pub fn loadVerifiedVlogRecord(
+        self: *BlockCache,
+        key: Key,
+        file: disk.File,
+        io: Io,
+        expected_key: []const u8,
+        value_len: usize,
+    ) !?VerifiedVlogHandle {
+        if (key.offset % vlog_format.entry_align != 0 or
+            key.offset > std.math.maxInt(u32) or expected_key.len > std.math.maxInt(u32) or
+            value_len > std.math.maxInt(u32))
+        {
+            return error.VLogCorrupted;
+        }
+        const payload_len = std.math.add(usize, expected_key.len, value_len) catch
+            return error.VLogCorrupted;
+        const record_len = std.math.add(
+            usize,
+            payload_len,
+            vlog_format.header_len + vlog_format.crc_len,
+        ) catch return error.VLogCorrupted;
+        _ = std.math.add(u64, key.offset, record_len) catch return error.VLogCorrupted;
+        if (record_len > 8192 or !self.canStore(key, record_len)) return null;
+
+        const shard = &self.shards[self.shardIndex(key)];
+        const bytes = try shard.allocator.alloc(u8, record_len);
+        var transferred = false;
+        defer if (!transferred) shard.allocator.free(bytes);
+        disk.preadAll(file, io, bytes, key.offset) catch |err| switch (err) {
+            error.UnexpectedEof => return error.VLogCorrupted,
+            else => return err,
+        };
+        const decoded = try vlog_format.decodeRecord(bytes);
+        if (decoded.value.len != value_len or !std.mem.eql(u8, decoded.key, expected_key)) {
+            return error.VLogCorrupted;
+        }
+
+        // insertDomainOwned consumes the private allocation on every path,
+        // including OOM and duplicate winners. No mutable alias escapes.
+        transferred = true;
+        var held = VerifiedVlogHandle.fromHandle(try shard.insertDomainOwned(.verified(key), .{
+            .data = bytes,
+            .allocation = bytes,
+            .allocator = shard.allocator,
+        }, decoded.header));
+        errdefer held.release();
+        if (!held.matches(expected_key, value_len)) return error.VLogCorrupted;
+        return held;
     }
 
     /// Copies a complete record into a private immutable allocation after verifying
