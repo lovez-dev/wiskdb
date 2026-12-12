@@ -9,6 +9,7 @@ const Io = @import("../io/io.zig").Io;
 const entry = @import("format.zig");
 const refcount = @import("../util/refcount.zig");
 const BlockCache = @import("../cache/block_cache.zig").BlockCache;
+const PageSize = @import("../cache/block_cache.zig").PageSize;
 const crc = @import("../util/crc.zig");
 const Target = @import("../util/read_target.zig").Target;
 
@@ -24,14 +25,17 @@ pub const Reader = struct {
     io: Io,
     file: disk.File,
     file_id: u64,
-    // Snapshot only complete pages at open. Appends remain readable through the
-    // record path without stat calls or stale partial-page cache entries.
+    // Capture raw EOF once. Round this immutable bound for each chosen layout;
+    // appended tails stay on the exact-read path until a new Reader opens.
     read_ahead_extent: u64 = 0,
     // Stop speculative admissions when the observed working set does not reuse
     // pages. Independent atomics affect admission only, never record correctness.
     page_lookups: std.atomic.Value(usize) = .init(0),
     page_hits: std.atomic.Value(usize) = .init(0),
-    page_disabled: std.atomic.Value(bool) = .init(false),
+    small_page_lookups: std.atomic.Value(usize) = .init(0),
+    small_page_hits: std.atomic.Value(usize) = .init(0),
+    page_mode: std.atomic.Value(PageMode) = .init(.uninitialized),
+
     // Approximate sequential-read hint: low 48 bits hold the last aligned end,
     // high 16 bits hold a saturating streak. Races can only change read-ahead
     // admission; cached bytes and requested records are still fully validated.
@@ -41,6 +45,7 @@ pub const Reader = struct {
     validation_checks: if (@import("builtin").is_test) std.atomic.Value(usize) else void =
         if (@import("builtin").is_test) .init(0) else {},
 
+    const PageMode = enum(u8) { uninitialized, large, small, disabled };
     const page_bytes = 64 * 1024;
     const page_namespace: u64 = 1 << 63;
 
@@ -59,8 +64,7 @@ pub const Reader = struct {
             .io = io,
             .file = file,
             .file_id = file_id,
-            .read_ahead_extent = (file.length(io.backend) catch 0) &
-                ~@as(u64, page_bytes - 1),
+            .read_ahead_extent = file.length(io.backend) catch 0,
         });
     }
 
@@ -193,6 +197,41 @@ pub const Reader = struct {
         return streak >= 8;
     }
 
+    // Separate counters prevent racing old-mode operations from contaminating
+    // the next mode's observations. A stale CAS can never enable a larger mode.
+    fn selectPageSize(self: *Reader, capacity: usize, sequential: bool) ?PageSize {
+        while (true) {
+            const mode = self.page_mode.load(.monotonic);
+            if (mode == .uninitialized) {
+                const initial: PageMode = if (self.read_ahead_extent <= capacity) .large else .small;
+                _ = self.page_mode.cmpxchgStrong(.uninitialized, initial, .monotonic, .monotonic);
+                continue;
+            }
+            if (mode == .disabled) {
+                // A local sequential streak may still read ahead using the
+                // legacy large layout. This never changes the global mode.
+                return if (sequential) .large else null;
+            }
+            const size: PageSize = if (mode == .large) .large else .small;
+            const lookups = self.pageLookups(size).load(.monotonic);
+            const hits = self.pageHits(size).load(.monotonic);
+            if (lookups >= 1024 and hits < lookups / 2) {
+                const next: PageMode = if (mode == .large) .small else .disabled;
+                _ = self.page_mode.cmpxchgStrong(mode, next, .monotonic, .monotonic);
+                continue;
+            }
+            return size;
+        }
+    }
+
+    fn pageLookups(self: *Reader, size: PageSize) *std.atomic.Value(usize) {
+        return if (size == .large) &self.page_lookups else &self.small_page_lookups;
+    }
+
+    fn pageHits(self: *Reader, size: PageSize) *std.atomic.Value(usize) {
+        return if (size == .large) &self.page_hits else &self.small_page_hits;
+    }
+
     const PageResult = union(enum) {
         ineligible,
         fallback,
@@ -218,11 +257,17 @@ pub const Reader = struct {
             offset,
             entry.header_len + expected_key.len + value_len + entry.crc_len,
         );
-        const page_offset = offset & ~@as(u64, page_bytes - 1);
+        // Capture one layout for this entire operation. Concurrent downgrade
+        // changes future admission only, never the key, bitmap or bounds here.
+        const size = self.selectPageSize(cache.capacityBytes(), sequential) orelse
+            return .ineligible;
+        const selected_bytes = size.bytes();
+        const complete_extent = self.read_ahead_extent & ~@as(u64, selected_bytes - 1);
+        const page_offset = offset & ~@as(u64, selected_bytes - 1);
         const start: usize = @intCast(offset - page_offset);
         const record_len = entry.header_len + expected_key.len + value_len + entry.crc_len;
-        if (record_len > page_bytes - start or
-            page_offset + page_bytes > self.read_ahead_extent)
+        if (record_len > selected_bytes - start or
+            page_offset + selected_bytes > complete_extent)
         {
             return .ineligible;
         }
@@ -230,27 +275,14 @@ pub const Reader = struct {
             .file_id = self.file_id,
             .offset = page_namespace | page_offset,
         };
-        if (!cache.canStore(key, @import("../cache/block_cache.zig").vlog_page_allocation_bytes)) {
-            return .ineligible;
-        }
-        var disabled = self.page_disabled.load(.monotonic);
-        if (!disabled) {
-            const lookups = self.page_lookups.load(.monotonic);
-            if (lookups >= 1024 and self.page_hits.load(.monotonic) < lookups / 2) {
-                self.page_disabled.store(true, .monotonic);
-                disabled = true;
-            }
-        }
-        // A sequential exception is local to this streak. Never globally enable
-        // speculative admissions again after a low-reuse working set disables them.
-        if (disabled and !sequential) return .ineligible;
+        if (!cache.canStore(key, size.retained())) return .ineligible;
         const record_key = @import("../cache/block_cache.zig").Key{
             .file_id = self.file_id,
             .offset = offset,
         };
         // A record hit suppresses the page lookup and its admission counters.
         // The discriminator identifies the byte layout without interpreting data.
-        if (cache.acquireVlog(record_key, key)) |cached| {
+        if (cache.acquireVlogSized(record_key, key, size)) |cached| {
             var held = cached;
             defer held.release();
             switch (held) {
@@ -258,8 +290,8 @@ pub const Reader = struct {
                     .value = try self.copyCachedValue(held, expected_key, value_len, target),
                 },
                 .checked_page => |page_handle| {
-                    _ = self.page_lookups.fetchAdd(1, .monotonic);
-                    _ = self.page_hits.fetchAdd(1, .monotonic);
+                    _ = self.pageLookups(size).fetchAdd(1, .monotonic);
+                    _ = self.pageHits(size).fetchAdd(1, .monotonic);
                     return .{ .value = try page_handle.readValue(
                         start,
                         expected_key,
@@ -268,8 +300,8 @@ pub const Reader = struct {
                     ) };
                 },
                 .page => |page_handle| {
-                    _ = self.page_lookups.fetchAdd(1, .monotonic);
-                    _ = self.page_hits.fetchAdd(1, .monotonic);
+                    _ = self.pageLookups(size).fetchAdd(1, .monotonic);
+                    _ = self.pageHits(size).fetchAdd(1, .monotonic);
                     const bytes = page_handle.bytes();
                     if (bytes.len < start + record_len) return .fallback;
                     const value = try self.validatedValue(
@@ -281,7 +313,7 @@ pub const Reader = struct {
                 },
             }
         }
-        _ = self.page_lookups.fetchAdd(1, .monotonic);
+        _ = self.pageLookups(size).fetchAdd(1, .monotonic);
 
         // Read-ahead is best effort: a fault outside the requested record must
         // not become a new read failure. The normal record read below determines
@@ -292,7 +324,7 @@ pub const Reader = struct {
             // making speculative bytes part of its failure contract.
             try disk.preadAll(self.file, self.io, &.{}, offset);
         }
-        var held = cache.loadVlogPage(key, self.file, self.io) catch return .fallback;
+        var held = cache.loadVlogPageSized(key, self.file, self.io, size) catch return .fallback;
         defer held.release();
         // Loading is speculative, but corruption of the requested record must
         // propagate. A failed result allocation leaves its validation bit valid.
@@ -918,7 +950,7 @@ test "reader pages: combined lookup prioritizes records and counts only page att
     try std.testing.expectEqual(@as(usize, 1), holder.data.page_hits.load(.monotonic));
 
     // A disabled page policy retains the ordinary record-cache lookup path.
-    holder.data.page_disabled.store(true, .monotonic);
+    holder.data.page_mode.store(.disabled, .monotonic);
     cache.invalidateFile(93);
     const before = cache.stats();
     _ = try holder.data.readValueTo(0, "key", payload.len, .{ .buffer = &output }, &cache, 8192);
@@ -947,6 +979,7 @@ test "reader pages: disabled low reuse permits only bounded contiguous streaks" 
     var output: [payload.len]u8 = undefined;
     // Model the existing low-reuse observations without 1024 extra disk reads.
     holder.data.page_lookups.store(1024, .monotonic);
+    holder.data.page_mode.store(.disabled, .monotonic);
     for (0..64) |i| {
         const offset = offsets[(i * 17) % 64];
         try std.testing.expectEqualSlices(u8, &payload, try holder.data.readValueTo(
@@ -958,7 +991,7 @@ test "reader pages: disabled low reuse permits only bounded contiguous streaks" 
             8192,
         ));
     }
-    try std.testing.expect(holder.data.page_disabled.load(.monotonic));
+    try std.testing.expect((holder.data.page_mode.load(.monotonic) == .disabled));
     try std.testing.expectEqual(@as(usize, 1024), holder.data.page_lookups.load(.monotonic));
     cache.invalidateFile(94);
 
@@ -975,7 +1008,7 @@ test "reader pages: disabled low reuse permits only bounded contiguous streaks" 
             try std.testing.expectEqual(@as(usize, 1024), holder.data.page_lookups.load(.monotonic));
         }
     }
-    try std.testing.expect(holder.data.page_disabled.load(.monotonic));
+    try std.testing.expect((holder.data.page_mode.load(.monotonic) == .disabled));
     // Crossing records stay in the streak, leaving at most the page-crossing
     // records themselves on the exact-read path after the initial seven reads.
     try std.testing.expect(holder.data.page_lookups.load(.monotonic) >= 1024 + 50);
@@ -1025,7 +1058,7 @@ test "reader pages: sequential exception retains validation and allocation failu
         }
         var held = try cache.insertCopy(key, &page);
         held.release();
-        holder.data.page_disabled.store(true, .monotonic);
+        holder.data.page_mode.store(.disabled, .monotonic);
         holder.data.sequential_hint.store((@as(u64, 7) << 48) | offset, .monotonic);
         var failing = std.testing.FailingAllocator.init(a, .{ .fail_index = 0 });
         const result = holder.data.readValueTo(
@@ -1041,7 +1074,7 @@ test "reader pages: sequential exception retains validation and allocation failu
             result,
         );
         try std.testing.expectEqual(damage == .none, failing.has_induced_failure);
-        try std.testing.expect(holder.data.page_disabled.load(.monotonic));
+        try std.testing.expect((holder.data.page_mode.load(.monotonic) == .disabled));
     }
 
     // Both speculative-page OOM and cache-entry OOM retain the exact validated
@@ -2400,4 +2433,142 @@ test "reader checked pages: speculative short reads fall back to the complete re
         cache.invalidateFile(111);
         try std.testing.expectEqual(@as(usize, 0), cache.stats().bytes);
     }
+}
+
+test "reader adaptive pages: capacity initialization and independent downgrade counters" {
+    var reader: Reader = undefined;
+    reader.page_mode = .init(.uninitialized);
+    reader.page_lookups = .init(0);
+    reader.page_hits = .init(0);
+    reader.small_page_lookups = .init(0);
+    reader.small_page_hits = .init(0);
+    reader.read_ahead_extent = 1 << 20;
+    try std.testing.expectEqual(PageSize.large, reader.selectPageSize(1 << 20, false).?);
+    reader.page_lookups.store(1024, .monotonic);
+    reader.page_hits.store(511, .monotonic);
+    try std.testing.expectEqual(PageSize.small, reader.selectPageSize(1 << 20, false).?);
+    // Old large-mode completions cannot count as small-mode hits or reset policy.
+    _ = reader.page_lookups.fetchAdd(1, .monotonic);
+    _ = reader.page_hits.fetchAdd(1, .monotonic);
+    try std.testing.expectEqual(@as(usize, 0), reader.small_page_lookups.load(.monotonic));
+    reader.small_page_lookups.store(1024, .monotonic);
+    reader.small_page_hits.store(512, .monotonic);
+    try std.testing.expectEqual(PageSize.small, reader.selectPageSize(1 << 20, false).?);
+    reader.small_page_hits.store(511, .monotonic);
+    try std.testing.expect(reader.selectPageSize(1 << 20, false) == null);
+    try std.testing.expectEqual(PageSize.large, reader.selectPageSize(1 << 20, true).?);
+    try std.testing.expectEqual(Reader.PageMode.disabled, reader.page_mode.load(.monotonic));
+    try std.testing.expect(reader.page_mode.cmpxchgStrong(
+        .large,
+        .small,
+        .monotonic,
+        .monotonic,
+    ) != null);
+    reader.page_mode.store(.uninitialized, .monotonic);
+    reader.small_page_lookups.store(0, .monotonic);
+    reader.small_page_hits.store(0, .monotonic);
+    try std.testing.expectEqual(PageSize.small, reader.selectPageSize((1 << 20) - 1, false).?);
+}
+
+test "reader adaptive pages: concurrent policy changes preserve both pinned layouts" {
+    const State = struct {
+        reader: *Reader,
+        start: std.atomic.Value(bool) = .init(false),
+        failures: std.atomic.Value(usize) = .init(0),
+
+        fn run(self: *@This()) void {
+            while (!self.start.load(.acquire)) std.atomic.spinLoopHint();
+            for (0..1024) |_| {
+                _ = self.reader.selectPageSize(1 << 20, true);
+                if (self.reader.page_mode.load(.monotonic) == .uninitialized) {
+                    _ = self.failures.fetchAdd(1, .monotonic);
+                }
+            }
+        }
+    };
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const io = Io{ .backend = std.testing.io };
+    var writer = try @import("writer.zig").Writer.create(tmp.dir, io, 121, 1 << 20);
+    defer writer.close(io);
+    _ = try writer.append(io, 1, 0, "key", "value", null);
+    try writer.file.setLength(io.backend, Reader.page_bytes);
+    const holder = try Reader.open(std.testing.allocator, tmp.dir, io, 121);
+    defer holder.release();
+    var cache = BlockCache.init(std.testing.allocator, io, 1 << 20);
+    defer cache.deinit();
+    const key = @import("../cache/block_cache.zig").Key{
+        .file_id = 121,
+        .offset = Reader.page_namespace,
+    };
+    var large = try cache.loadVlogPageSized(key, holder.data.file, io, .large);
+    defer large.release();
+    var small = try cache.loadVlogPageSized(key, holder.data.file, io, .small);
+    defer small.release();
+    holder.data.page_lookups.store(1024, .monotonic);
+    holder.data.small_page_lookups.store(1024, .monotonic);
+    var state = State{ .reader = &holder.data };
+    var threads: [4]std.Thread = undefined;
+    for (&threads) |*thread| thread.* = try std.Thread.spawn(.{}, State.run, .{&state});
+    state.start.store(true, .release);
+    var output: [5]u8 = undefined;
+    for (0..128) |_| {
+        try std.testing.expectEqualStrings("value", try large.readValue(
+            0,
+            "key",
+            5,
+            .{ .buffer = &output },
+        ));
+        try std.testing.expectEqualStrings("value", try small.readValue(
+            0,
+            "key",
+            5,
+            .{ .buffer = &output },
+        ));
+    }
+    for (&threads) |*thread| thread.join();
+    try std.testing.expectEqual(@as(usize, 0), state.failures.load(.monotonic));
+    try std.testing.expectEqual(Reader.PageMode.disabled, holder.data.page_mode.load(.monotonic));
+}
+
+test "reader adaptive pages: captured partial EOF cannot cache later growth" {
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const io = Io{ .backend = std.testing.io };
+    var writer = try @import("writer.zig").Writer.create(tmp.dir, io, 122, 1 << 20);
+    defer writer.close(io);
+    _ = try writer.append(io, 1, 0, "key", "value", null);
+    const initial_extent = PageSize.small.bytes() - 8;
+    try writer.file.setLength(io.backend, initial_extent);
+    const old = try Reader.open(std.testing.allocator, tmp.dir, io, 122);
+    defer old.release();
+    try writer.file.setLength(io.backend, Reader.page_bytes);
+    var cache = BlockCache.init(std.testing.allocator, io, PageSize.small.retained());
+    defer cache.deinit();
+    // The old reader starts large but has no complete large OR small page.
+    old.data.page_mode.store(.small, .monotonic);
+    var output: [5]u8 = undefined;
+    try std.testing.expectEqualStrings("value", try old.data.readValueTo(
+        0,
+        "key",
+        5,
+        .{ .buffer = &output },
+        &cache,
+        8192,
+    ));
+    try std.testing.expectEqual(@as(usize, 0), old.data.small_page_lookups.load(.monotonic));
+    cache.invalidateFile(122);
+    const fresh = try Reader.open(std.testing.allocator, tmp.dir, io, 122);
+    defer fresh.release();
+    try std.testing.expectEqualStrings("value", try fresh.data.readValueTo(
+        0,
+        "key",
+        5,
+        .{ .buffer = &output },
+        &cache,
+        8192,
+    ));
+    try std.testing.expectEqual(Reader.PageMode.small, fresh.data.page_mode.load(.monotonic));
+    try std.testing.expectEqual(@as(usize, 1), fresh.data.small_page_lookups.load(.monotonic));
+    try std.testing.expectEqual(PageSize.small.retained(), cache.stats().bytes);
 }
