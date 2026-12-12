@@ -1,169 +1,91 @@
-name: Linux CPU and syscall diagnostics
+name: Linux CPU report recovery
 
 on:
   workflow_dispatch:
 
 permissions:
   contents: read
+  actions: read
 
 concurrency:
   group: linux-profile-${{ github.ref }}
   cancel-in-progress: true
 
 jobs:
-  profile:
-    name: Diagnostic profiles only (not performance acceptance)
+  report:
+    name: Decode existing diagnostic samples only
     runs-on: ubuntu-24.04
     timeout-minutes: 45
     env:
-      # Preserve Rust release optimization while retaining function names for sampling.
       CARGO_PROFILE_RELEASE_DEBUG: 1
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
       - uses: mlugg/setup-zig@d1434d08867e3ee9daa34448df10607b98908d29 # v2
         with:
           version: 0.17.1
-      - name: Prepare diagnostic tools
+      - name: Prepare matching symbols and tools
         run: |
           mkdir -p tmp/linux-profile
           sudo apt-get update > tmp/linux-profile/apt-update.log 2>&1
-          sudo apt-get install -y linux-tools-generic strace > tmp/linux-profile/apt-install.log 2>&1
+          sudo apt-get install -y linux-tools-generic > tmp/linux-profile/apt-install.log 2>&1
           rustup default stable
-      - name: Build unchanged benchmark programs
-        run: |
           zig build bench -Doptimize=fast
           cargo build --release --locked --manifest-path benchmarks/rust/Cargo.toml
-      - name: Collect CPU stacks and syscall summaries
+      - name: Download existing samples
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: >-
+          gh run download 48901872482 --repo lovez-dev/wiskdb
+          --name linux-profile-48901872482 --dir tmp/original-profile
+      - name: Verify binary identity and decode original profiles
         run: |
           python3 - <<'PY'
           import glob
           import hashlib
           import json
-          import os
           import pathlib
-          import shlex
           import subprocess
-          import time
 
-          root = pathlib.Path.cwd()
-          output = root / "tmp/linux-profile"
-          databases = root / "tmp/profile-databases"
-          databases.mkdir(parents=True, exist_ok=True)
-          cpu = min(os.sched_getaffinity(0))
-          candidates = sorted(glob.glob("/usr/lib/linux-tools/*/perf"))
-          if not candidates:
-              raise RuntimeError("No actual linux-tools perf executable was installed")
-          perf = candidates[-1]
+          original = pathlib.Path("tmp/original-profile")
+          output = pathlib.Path("tmp/linux-profile")
+          expected = json.loads((original / "environment.json").read_text())
+          binaries = {"wiskdb": pathlib.Path("zig-out/bin/wiskdb-bench"),
+                      "fjall": pathlib.Path("benchmarks/rust/target/release/rust-kv-bench")}
+          actual = {engine: hashlib.sha256(path.read_bytes()).hexdigest()
+                    for engine, path in binaries.items()}
+          identity = {"original": expected["sha256"], "rebuilt": actual}
+          (output / "binary-identity.json").write_text(json.dumps(identity, indent=2) + "\n")
+          perf = sorted(glob.glob("/usr/lib/linux-tools/*/perf"))[-1]
           commands = []
-
-          def run(label, command, timeout=600):
-              started = time.time()
-              record = {"label": label, "command": command, "shell": shlex.join(command),
-                        "started_unix": started, "timeout_seconds": timeout}
-              with (output / (label + ".stdout")).open("w") as stdout:
-                  with (output / (label + ".stderr")).open("w") as stderr:
-                      try:
-                          completed = subprocess.run(command, stdout=stdout, stderr=stderr,
-                                                     timeout=timeout, check=False)
-                          record["returncode"] = completed.returncode
-                      except subprocess.TimeoutExpired:
-                          record["returncode"] = 124
-                          record["timed_out"] = True
-              record["elapsed_seconds"] = time.time() - started
-              commands.append(record)
-              (output / "commands.json").write_text(json.dumps(commands, indent=2) + "\n")
-              print(label, record["returncode"], flush=True)
-              return record["returncode"]
-
-          for label, command in [
-              ("uname", ["uname", "-a"]),
-              ("cpu", ["lscpu"]),
-              ("zig", ["zig", "version"]),
-              ("rustc", ["rustc", "--version", "--verbose"]),
-              ("cargo", ["cargo", "--version"]),
-              ("commit", ["git", "rev-parse", "HEAD"]),
-              ("parent", ["git", "rev-parse", "HEAD^"]),
-              ("perf-version", [perf, "--version"]),
-              ("perf-paranoid", ["sysctl", "kernel.perf_event_paranoid"]),
-          ]:
-              run(label, command, 60)
-          environment = {"cpu": cpu, "allowed_cpus": sorted(os.sched_getaffinity(0)),
-                         "perf": perf, "rust_release_debug": os.environ.get(
-                             "CARGO_PROFILE_RELEASE_DEBUG"), "diagnostic_only": True,
-                         "source_base": "e86f7fa6792d151a4f6f9ca6b83bd077ad10882a"}
-          binaries = {"wiskdb": root / "zig-out/bin/wiskdb-bench",
-                      "fjall": root / "benchmarks/rust/target/release/rust-kv-bench"}
-          environment["sha256"] = {
-              engine: hashlib.sha256(path.read_bytes()).hexdigest()
-              for engine, path in binaries.items()
-          }
-          environment["lock_sha256"] = hashlib.sha256(
-              (root / "benchmarks/rust/Cargo.lock").read_bytes()).hexdigest()
-          (output / "environment.json").write_text(json.dumps(environment, indent=2) + "\n")
-          (output / "README.md").write_text(
-              "# Linux diagnostic evidence\n\n"
-              "These profiles are diagnostic only, not performance acceptance.\n"
-              "The unchanged checked benchmark validates values, deletion, scans and reopen.\n"
-              "CPU samples cover the complete process, including dataset generation, fill, "
-              "timed phases, verification, reopen and cleanup; they are not phase-specific.\n"
-              "Both engines use the same runner and one allowed CPU. Every process uses a "
-              "fresh database path. Rust uses release optimization with debug symbols.\n"
-              "Each process is bounded to 600 seconds; exit codes and exact commands are "
-              "in commands.json. perf permission failures are retained and retried with sudo.\n"
-              "Strace changes execution timing and its counts cover the complete process.\n"
-              "Database directories are intentionally excluded from artifacts.\n")
-
-          def benchmark(engine, label, count, size, mode):
-              command = [str(binaries[engine])]
-              if engine == "fjall":
-                  command.append("fjall")
-              command += [str(databases / label), str(count), str(size), mode]
-              return ["timeout", "--signal=TERM", "--kill-after=10s", "600s",
-                      "taskset", "-c", str(cpu)] + command
-
-          for size in (128, 4096):
-              for engine in ("wiskdb", "fjall"):
+          for engine in binaries:
+              if actual[engine] != expected["sha256"][engine]:
+                  print("Binary hash differs; retain mismatch evidence:", engine)
+              for size in (128, 4096):
                   label = f"perf-{engine}-async-65536-{size}"
-                  data = output / (label + ".data")
-                  command = [perf, "record", "-e", "cpu-clock:u", "-F", "499",
-                             "--call-graph", "dwarf,8192", "-o", str(data), "--"]
-                  rc = run(label, command + benchmark(engine, label, 65536, size, "async"), 620)
-                  sudo = False
-                  if rc != 0:
-                      error = (output / (label + ".stderr")).read_text()
-                      if any(term in error.lower() for term in
-                             ("permission", "operation not permitted", "perf_event_paranoid")):
-                          sudo = True
-                          retry = label + "-sudo"
-                          rc = run(retry, ["sudo", "-n"] + command + benchmark(
-                              engine, retry, 65536, size, "async"), 620)
-                  prefix = ["sudo", "-n"] if sudo else []
-                  run(label + "-report", prefix + [perf, "report", "--stdio", "--no-children",
-                      "--percent-limit", "0.5", "-i", str(data)], 120)
-                  run(label + "-callgraph", prefix + [perf, "report", "--stdio", "--children",
-                      "--call-graph", "graph,0.5,caller", "-i", str(data)], 120)
-                  if sudo:
-                      run(label + "-artifact-access", ["sudo", "-n", "chmod", "a+r", str(data)], 60)
-
-          for mode, count, size in (("sync", 4096, 128), ("async", 65536, 4096)):
-              for engine in ("wiskdb", "fjall"):
-                  label = f"strace-{engine}-{mode}-{count}-{size}"
-                  run(label, ["strace", "-c", "-f", "-e",
-                      "trace=fsync,fdatasync,pwrite64,pwritev,pwritev2,write,writev,pread64,preadv,preadv2,read,readv,ftruncate,msync",
-                      "-o", str(output / (label + ".summary")), "--"] + benchmark(
-                          engine, label, count, size, mode), 620)
-          failures = [record["label"] for record in commands
-                      if record["returncode"] != 0 and record["label"].startswith("strace-")]
-          (output / "validation.json").write_text(json.dumps({"strace_failures": failures},
-                                                            indent=2) + "\n")
-          if failures:
-              raise RuntimeError("A traced benchmark failed; inspect retained process output")
+                  for suffix, options in [
+                      ("report", ["--no-children", "--percent-limit", "0.5"]),
+                      ("callgraph", ["--children", "--call-graph", "graph,0.5,caller"]),
+                  ]:
+                      command = [perf, "report", "-f", "--stdio", "-i",
+                                 str(original / (label + ".data"))] + options
+                      with (output / (label + "-" + suffix + ".stdout")).open("w") as stdout:
+                          with (output / (label + "-" + suffix + ".stderr")).open("w") as stderr:
+                              process = subprocess.run(command, stdout=stdout, stderr=stderr,
+                                                       timeout=180, check=False)
+                      commands.append({"command": command, "returncode": process.returncode})
+          (output / "commands.json").write_text(json.dumps(commands, indent=2) + "\n")
+          (output / "README.md").write_text(
+              "Reports decode existing CPU samples from run 48901872482.\n"
+              "No benchmark process or new sampling was run. Diagnostic only.\n"
+              "Check binary-identity.json and perf report stderr for symbol identity.\n")
+          if any(command["returncode"] for command in commands):
+              raise RuntimeError("Some reports failed; inspect retained stderr")
           PY
-      - name: Retain diagnostic evidence regardless of success
+      - name: Retain decoded reports regardless of success
         if: always()
         uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
         with:
-          name: linux-profile-${{ github.run_id }}
+          name: linux-profile-reports-${{ github.run_id }}
           path: tmp/linux-profile/
           retention-days: 14
           if-no-files-found: warn
