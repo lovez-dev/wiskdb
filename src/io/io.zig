@@ -258,6 +258,48 @@ pub fn pwriteAll(
     try file.writePositionalAll(io.backend, bytes, offset);
 }
 
+/// Write at most eight borrowed slices completely, without copying their payloads.
+/// Short writes advance across slice boundaries. Fault injection counts each
+/// physical backend call; an error may leave a partial tail for caller rollback.
+pub fn pwritevAll(
+    file: File,
+    io: Io,
+    buffers: []const []const u8,
+    offset: u64,
+) File.WritePositionalError!void {
+    std.debug.assert(buffers.len <= 8);
+    var pending: [8][]const u8 = undefined;
+    var count: usize = 0;
+    var total: u64 = 0;
+    for (buffers) |bytes| {
+        total = std.math.add(u64, total, bytes.len) catch return error.FileTooBig;
+        if (bytes.len == 0) continue;
+        pending[count] = bytes;
+        count += 1;
+    }
+    _ = std.math.add(u64, offset, total) catch return error.FileTooBig;
+
+    var first: usize = 0;
+    var position = offset;
+    while (first < count) {
+        if (comptime builtin.is_test) {
+            if (io.test_faults) |faults| {
+                if (faults.write.shouldFail(file.handle)) return error.InputOutput;
+            }
+        }
+        const written = try file.writePositional(io.backend, pending[first..count], position);
+        if (written == 0 or written > total) return error.InputOutput;
+        total -= written;
+        position += written;
+        var consumed = written;
+        while (first < count and consumed >= pending[first].len) {
+            consumed -= pending[first].len;
+            first += 1;
+        }
+        if (first < count) pending[first] = pending[first][consumed..];
+    }
+}
+
 /// Synchronize file contents and metadata.
 pub fn fsync(file: File, io: Io) File.SyncError!void {
     if (comptime builtin.is_test) {

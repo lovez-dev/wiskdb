@@ -175,23 +175,10 @@ inline fn appendWalLocked(
         }
     }
 
-    var pos: usize = 0;
-    while (pos < batch.items.len) {
-        const end = @min(pos + wf.max_payload_len, batch.items.len);
-        const kind: wf.FrameType = if (pos == 0 and end == batch.items.len)
-            .full
-        else if (pos == 0)
-            .first
-        else if (end == batch.items.len)
-            .last
-        else
-            .middle;
-        try db.wal.append(db.io, kind, batch.items[pos..end]);
-        pos = end;
+    if (batch.items.len > wf.max_payload_len) {
+        return db.wal.appendBatch(db.io, batch.items, if (synchronous) last else null);
     }
-    if (synchronous) {
-        try db.wal.appendSynced(db.io, last);
-    }
+    try db.wal.append(db.io, .full, batch.items);
 }
 
 inline fn commitWriteLocked(db: *Db, last: u64) !void {
@@ -880,6 +867,165 @@ test "synchronous WAL: failed barriers never acknowledge or expose a batch" {
         try std.testing.expect(actual == null);
         try std.testing.expectError(error.WriteFailed, db.put("later", "blocked"));
     }
+}
+
+// Preserve the original backend userdata for every callback. This test backend
+// completes a vector even on platforms whose native backend writes one slice,
+// so TestFaults can fail the second complete group consistently across platforms.
+const BatchWriteProbe = struct {
+    fn complete(
+        raw: ?*anyopaque,
+        file: @import("io/io.zig").File,
+        header: []const u8,
+        buffers: []const []const u8,
+        splat: usize,
+        offset: u64,
+    ) @import("io/io.zig").File.WritePositionalError!usize {
+        std.debug.assert(header.len == 0 and splat == 1);
+        var written: usize = 0;
+        for (buffers) |bytes| {
+            var pos: usize = 0;
+            while (pos < bytes.len) {
+                const n = try std.testing.io.vtable.fileWritePositional(
+                    raw,
+                    file,
+                    &.{},
+                    &.{bytes[pos..]},
+                    1,
+                    offset + written,
+                );
+                if (n == 0) return error.InputOutput;
+                pos += n;
+                written += n;
+            }
+        }
+        return written;
+    }
+
+    fn cancelLater(
+        raw: ?*anyopaque,
+        file: @import("io/io.zig").File,
+        header: []const u8,
+        buffers: []const []const u8,
+        splat: usize,
+        offset: u64,
+    ) @import("io/io.zig").File.WritePositionalError!usize {
+        // Only a later group starts with MIDDLE; the first starts with FIRST.
+        // Match the complete header shape so unrelated file writes are delegated.
+        if (buffers.len > 0 and buffers[0].len == wf.frame_header_len and
+            std.mem.eql(u8, buffers[0][0..4], wf.magic) and
+            buffers[0][4] == @backingInt(wf.FrameType.middle))
+        {
+            return error.Canceled;
+        }
+        return complete(raw, file, header, buffers, splat, offset);
+    }
+};
+
+fn expectLaterVectorFailure(canceled: bool) !void {
+    const disk = @import("io/io.zig");
+    const allocator = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{ .iterate = true });
+    defer tmp.cleanup();
+    var faults: disk.TestFaults = .{};
+    var vtable = std.testing.io.vtable.*;
+    vtable.fileWritePositional = if (canceled) BatchWriteProbe.cancelLater else BatchWriteProbe.complete;
+    const io = Io{
+        .backend = .{ .userdata = std.testing.io.userdata, .vtable = &vtable },
+        .test_faults = &faults,
+    };
+    var db = try Db.open(allocator, io, tmp.dir, .{
+        .durability = .sync,
+        .automatic_gc = false,
+    });
+    defer db.deinit();
+    try db.put("confirmed", "old-value");
+    db.worker.waitIdle();
+    const before = db.wal.end;
+    const sequence = db.last_seq.load(.acquire);
+    const durable = db.durable_seq.load(.acquire);
+    const old_wal_id = db.wal_id;
+    const value = try allocator.alloc(u8, 6 * @as(usize, wf.max_payload_len));
+    defer allocator.free(value);
+    @memset(value, 'f');
+    const expected_error = if (canceled) error.Canceled else error.InputOutput;
+    if (!canceled) faults.write.arm(db.wal.file.handle, 1);
+    try std.testing.expectError(expected_error, db.put("failed-vector", value));
+    if (!canceled) try std.testing.expectEqual(@as(usize, 2), faults.write.callCount());
+    faults.write.disarm();
+    db.worker.waitIdle();
+
+    // EOF may already contain reserved zeros. Inspect bytes at the old append
+    // boundary rather than mistaking reserved length for physical write progress.
+    var header: [wf.frame_header_len]u8 = undefined;
+    try disk.preadAll(db.wal.file, io, &header, before);
+    const first = try wf.decodeHeader(&header);
+    try std.testing.expectEqual(wf.FrameType.first, first.frame_type);
+    try std.testing.expectEqual(wf.max_payload_len, first.payload_len);
+    const frame_bytes = @as(u64, wf.frame_header_len) + wf.max_payload_len;
+    try disk.preadAll(db.wal.file, io, &header, before + 3 * frame_bytes);
+    try std.testing.expectEqual(wf.FrameType.middle, (try wf.decodeHeader(&header)).frame_type);
+    try disk.preadAll(db.wal.file, io, &header, before + 4 * frame_bytes);
+    try std.testing.expectEqualSlices(u8, &(@as([wf.frame_header_len]u8, @splat(0))), &header);
+    try std.testing.expectEqual(before, db.wal.end);
+    try std.testing.expectEqual(sequence, db.last_seq.load(.acquire));
+    try std.testing.expectEqual(durable, db.durable_seq.load(.acquire));
+    try std.testing.expectEqual(error.WriteFailed, db.background_error.?);
+    try std.testing.expect((try db.get("failed-vector")) == null);
+    try std.testing.expectError(error.WriteFailed, db.put("later", "blocked"));
+    try std.testing.expectError(error.WriteFailed, db.close());
+
+    // Terminal cleanup trims the incomplete physical tail to logical end.
+    var name_buffer: [32]u8 = undefined;
+    const wal_name = try std.fmt.bufPrint(&name_buffer, "WAL/{d:0>6}.wal", .{old_wal_id});
+    const old_wal = try tmp.dir.openFile(std.testing.io, wal_name, .{});
+    defer old_wal.close(std.testing.io);
+    try std.testing.expectEqual(before, try old_wal.length(std.testing.io));
+    var reopened = try Db.open(allocator, .{ .backend = std.testing.io }, tmp.dir, .{
+        .durability = .sync,
+        .automatic_gc = false,
+    });
+    defer reopened.deinit();
+    const confirmed = (try reopened.get("confirmed")) orelse return error.TestUnexpectedResult;
+    defer allocator.free(confirmed);
+    try std.testing.expectEqualStrings("old-value", confirmed);
+    try std.testing.expect((try reopened.get("failed-vector")) == null);
+    try std.testing.expect((try reopened.get("later")) == null);
+    try reopened.put("after-recovery", "accepted");
+}
+
+test "synchronous WAL: second vector group failure retains confirmed data on reopen" {
+    try expectLaterVectorFailure(false);
+}
+
+test "synchronous WAL: later vector group cancellation retains confirmed data on reopen" {
+    try expectLaterVectorFailure(true);
+}
+
+test "synchronous WAL: fragmented vector batch barrier failure never publishes" {
+    const disk = @import("io/io.zig");
+    var tmp = std.testing.tmpDir(.{ .iterate = true });
+    defer tmp.cleanup();
+    var faults: disk.TestFaults = .{};
+    const io = Io{ .backend = std.testing.io, .test_faults = &faults };
+    var db = try Db.open(std.testing.allocator, io, tmp.dir, .{
+        .durability = .sync,
+        .automatic_gc = false,
+    });
+    defer db.deinit();
+    const value = try std.testing.allocator.alloc(u8, 5 * @as(usize, wf.max_payload_len));
+    defer std.testing.allocator.free(value);
+    @memset(value, 'v');
+    faults.sync.arm(db.wal.file.handle, 0);
+    try std.testing.expectError(error.InputOutput, db.put("unacknowledged-vector", value));
+    faults.sync.disarm();
+    try std.testing.expectEqual(@as(u64, 0), db.durable_seq.load(.acquire));
+    try std.testing.expectEqual(@as(u64, 0), db.last_seq.load(.acquire));
+    try std.testing.expectEqual(error.WriteFailed, db.background_error.?);
+    const actual = try db.get("unacknowledged-vector");
+    defer if (actual) |bytes| db.allocator.free(bytes);
+    try std.testing.expect(actual == null);
+    try std.testing.expectError(error.WriteFailed, db.put("later", "blocked"));
 }
 
 test "synchronous WAL: MemTable allocation failure leaves watermark unacknowledged" {
