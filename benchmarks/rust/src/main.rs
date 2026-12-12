@@ -914,7 +914,9 @@ mod tests {
             3,
             || {
                 attempts += 1;
-                Err(sled::Error::Io(io::Error::from(io::ErrorKind::PermissionDenied)))
+                Err(sled::Error::Io(io::Error::from(
+                    io::ErrorKind::PermissionDenied,
+                )))
             },
             || panic!("non-transient errors must not wait"),
         );
