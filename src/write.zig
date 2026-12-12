@@ -78,6 +78,7 @@ inline fn encodeOneLocked(
     known_checksum: ?u32,
     wal_covers_values: bool,
 ) !void {
+    if (!grouped) ptr_out.* = .{ .file_id = 0, .offset = 0 };
     var hdr: [28]u8 = @splat(0);
     var key: []const u8 = "";
     var inline_bytes: []const u8 = &.{};
@@ -103,7 +104,10 @@ inline fn encodeOneLocked(
             const checksum = known_checksum orelse crc.crc32(p.value);
             checksum_out.* = checksum;
             coding.putU32(hdr[24..28], checksum);
-            if (p.value.len < db.options.value_threshold) {
+            if (wal_covers_values or p.value.len < db.options.value_threshold) {
+                // The WAL owns the complete value until SST publication. Keep the
+                // same inline representation in memory instead of writing an
+                // unused VLog copy and registering a nonexistent reference.
                 coding.putU32(hdr[0..4], 0b010);
                 inline_bytes = p.value;
             } else {
@@ -111,20 +115,12 @@ inline fn encodeOneLocked(
                     ptr_out.* = try file_ids.appendVlogLocked(db, seq, 0, p.key, p.value, checksum);
                 }
                 // Rotation only advances file ids under the write mutex.
-                // Keep this cache batch-local: later WALs must register again.
                 if (registered_vlog.* != ptr_out.*.file_id) {
                     try db.vlog.registerReplayable(db.io, ptr_out.*.file_id, db.wal_id);
                     registered_vlog.* = ptr_out.*.file_id;
                 }
-                if (wal_covers_values) {
-                    // Runtime entries still use real VLog pointers. Recovery may
-                    // rebuild these as inline entries using the existing format.
-                    coding.putU32(hdr[0..4], 0b010);
-                    inline_bytes = p.value;
-                } else {
-                    coding.putU64(hdr[12..20], ptr_out.*.file_id);
-                    coding.putU32(hdr[20..24], @intCast(ptr_out.*.offset));
-                }
+                coding.putU64(hdr[12..20], ptr_out.*.file_id);
+                coding.putU32(hdr[20..24], @intCast(ptr_out.*.offset));
             }
         },
     }
@@ -140,12 +136,13 @@ inline fn publishOneLocked(
     seq: u64,
     ptr: vw.Pointer,
     checksum: u32,
+    wal_covers_values: bool,
 ) !void {
     const mt = &db.memtables.current.data;
     switch (op) {
         .del => |k| try mt.delete(seq, k),
         .put => |p| {
-            const is_inline = p.value.len < db.options.value_threshold;
+            const is_inline = wal_covers_values or p.value.len < db.options.value_threshold;
             var header_buf: [ivfmt.expiry_header_len]u8 = undefined;
             const header = (ivfmt.Header{
                 .flags = if (is_inline) ivfmt.inline_value else 0,
@@ -241,7 +238,7 @@ inline fn writeSingleOpLocked(db: *Db, op: Op, known_checksum: ?u32) !void {
     }
     wal_started = true;
     try appendWalLocked(db, batch, first, wal_covers_values);
-    try publishOneLocked(db, op, first, ptr, checksum);
+    try publishOneLocked(db, op, first, ptr, checksum, wal_covers_values);
     try commitWriteLocked(db, first);
 }
 
@@ -315,7 +312,7 @@ fn writeUnqueued(db: *Db, ops: []const Op, prepared_checksums: ?[]const u32) !vo
 
     // Group only external puts that fit without rotating the VLog.
     var records: [256]vw.Writer.Record = undefined;
-    var grouped = true;
+    var grouped = !wal_covers_values;
     if (grouped) {
         const format = @import("vlog/format.zig");
         var total: u64 = 0;
@@ -414,7 +411,7 @@ fn writeUnqueued(db: *Db, ops: []const Op, prepared_checksums: ?[]const u32) !vo
     try appendWalLocked(db, batch, my_last, wal_covers_values);
 
     for (ops, 0..) |op, i| {
-        try publishOneLocked(db, op, first + i, ptrs[i], checksums[i]);
+        try publishOneLocked(db, op, first + i, ptrs[i], checksums[i], wal_covers_values);
     }
 
     try commitWriteLocked(db, my_last);
@@ -1066,7 +1063,106 @@ test "synchronous WAL: MemTable allocation failure leaves watermark unacknowledg
     try std.testing.expect((try reader.next(io)) == null);
 }
 
-test "full-value WAL: sync uses one WAL barrier while runtime entries remain external" {
+test "full-value WAL: grouped large puts and threshold boundaries stay inline through publication" {
+    const allocator = std.testing.allocator;
+    const io = Io{ .backend = std.testing.io };
+    var tmp = std.testing.tmpDir(.{ .iterate = true });
+    defer tmp.cleanup();
+    const large: [4096]u8 = @splat('g');
+    const threshold: [512]u8 = @splat('t');
+    const ops = [_]Op{
+        .{ .put = .{ .key = "group-a", .value = &large } },
+        .{ .put = .{ .key = "group-b", .value = &large } },
+        .{ .put = .{ .key = "threshold", .value = &threshold } },
+        .{ .put = .{ .key = "below", .value = threshold[0..511] } },
+    };
+    {
+        var db = try Db.open(allocator, io, tmp.dir, .{
+            .durability = .sync,
+            .automatic_gc = false,
+            .value_threshold = 512,
+        });
+        defer db.deinit();
+        const size = db.vlog.writer.size;
+        // The first two puts would take appendGroup without the full-value plan.
+        try writeBatch(&db, ops[0..2]);
+        try writeBatch(&db, ops[2..]);
+        for (ops) |op| {
+            const entry = op.put;
+            const stored = db.memtables.current.data.get(entry.key, db.last_seq.load(.acquire)).?;
+            const header = try ivfmt.Header.decode(stored);
+            try std.testing.expect(header.isInline());
+            try std.testing.expectEqual(@as(u64, 0), header.file_id);
+            try std.testing.expectEqual(@as(u32, 0), header.offset);
+            try std.testing.expectEqualSlices(u8, entry.value, stored[ivfmt.header_len..]);
+        }
+        try std.testing.expectEqual(size, db.vlog.writer.size);
+        try std.testing.expectEqual(@as(u32, 0), db.vlog.replayable.count());
+        try db.flush();
+        try db.collectGarbage();
+        try expectBatch(&db, &ops);
+        // Another generation exercises merging inline SST entries and tombstones.
+        try db.put("group-a", &threshold);
+        try db.delete("group-b");
+        try db.flush();
+        try db.collectGarbage();
+        try db.close();
+    }
+    var reopened = try Db.open(allocator, io, tmp.dir, .{
+        .durability = .sync,
+        .automatic_gc = false,
+    });
+    defer reopened.deinit();
+    try expectBatch(&reopened, &.{
+        .{ .put = .{ .key = "group-a", .value = &threshold } },
+        .{ .del = "group-b" },
+        ops[2],
+        ops[3],
+    });
+}
+
+test "full-value WAL: large inline publication OOM latches and recovery restores the durable batch" {
+    const allocator = std.testing.allocator;
+    const io = Io{ .backend = std.testing.io };
+    var tmp = std.testing.tmpDir(.{ .iterate = true });
+    defer tmp.cleanup();
+    const value: [32768]u8 = @splat('m');
+    {
+        var db = try Db.open(allocator, io, tmp.dir, .{
+            .durability = .sync,
+            .automatic_gc = false,
+        });
+        defer db.deinit();
+        try db.wal_scratch.ensureTotalCapacity(db.internal_allocator, value.len + 128);
+        const arena = &db.memtables.current.data.arena;
+        const saved = arena.child_allocator;
+        var failing = std.testing.FailingAllocator.init(saved, .{ .fail_index = 0 });
+        {
+            arena.child_allocator = failing.allocator();
+            defer arena.child_allocator = saved;
+            try std.testing.expectError(error.OutOfMemory, db.put("large-inline", &value));
+        }
+        try std.testing.expect(failing.has_induced_failure);
+        try std.testing.expectEqual(@as(u64, 0), db.last_seq.load(.acquire));
+        try std.testing.expectEqual(@as(u64, 0), db.durable_seq.load(.acquire));
+        try std.testing.expectEqual(@as(u32, 0), db.vlog.replayable.count());
+        try std.testing.expect((try db.get("large-inline")) == null);
+        try std.testing.expectError(error.WriteFailed, db.put("retry", "blocked"));
+        // An errored write may recover, but cannot be acknowledged at runtime.
+        try db.wal.sync(io);
+        try std.testing.expectError(error.WriteFailed, db.close());
+    }
+    var reopened = try Db.open(allocator, io, tmp.dir, .{
+        .durability = .sync,
+        .automatic_gc = false,
+    });
+    defer reopened.deinit();
+    try expectBatch(&reopened, &.{.{ .put = .{ .key = "large-inline", .value = &value } }});
+    try reopened.put("retry", "after-reopen");
+    try expectBatch(&reopened, &.{.{ .put = .{ .key = "retry", .value = "after-reopen" } }});
+}
+
+test "full-value WAL: sync publishes inline entries without VLog writes or registration" {
     const disk = @import("io/io.zig");
     var faults: disk.TestFaults = .{};
     const io = Io{ .backend = std.testing.io, .test_faults = &faults };
@@ -1079,6 +1175,8 @@ test "full-value WAL: sync uses one WAL barrier while runtime entries remain ext
     defer db.deinit();
     const value: [4096]u8 = @splat('v');
 
+    const vlog_size = db.vlog.writer.size;
+    const vlog_dirty = db.vlog.writer.content_dirty;
     faults.sync.arm(db.vlog.writer.file.handle, 0);
     try db.put("one", &value);
     try std.testing.expectEqual(@as(usize, 0), faults.sync.callCount());
@@ -1091,14 +1189,17 @@ test "full-value WAL: sync uses one WAL barrier while runtime entries remain ext
     try writeBatch(&db, &ops);
     try std.testing.expectEqual(@as(usize, 1), faults.sync.callCount());
     faults.sync.disarm();
-    try std.testing.expect(db.vlog.writer.content_dirty);
+    try std.testing.expectEqual(vlog_dirty, db.vlog.writer.content_dirty);
+    try std.testing.expectEqual(vlog_size, db.vlog.writer.size);
+    try std.testing.expectEqual(vlog_size, try db.vlog.writer.file.length(io.backend));
+    try std.testing.expectEqual(@as(u32, 0), db.vlog.replayable.count());
     const header = try ivfmt.Header.decode(db.memtables.current.data.get(
         "two",
         db.last_seq.load(.acquire),
     ).?);
-    try std.testing.expect(!header.isInline());
-    try std.testing.expectEqual(db.vlog.writer.file_id, header.file_id);
-    try std.testing.expect(db.vlog.replayableProtected(db.io, header.file_id, db.wal_id));
+    try std.testing.expect(header.isInline());
+    try std.testing.expectEqual(@as(u64, 0), header.file_id);
+    try std.testing.expectEqual(@as(u32, 0), header.offset);
     try expectBatch(&db, &ops);
     try db.sync();
     try std.testing.expect(!db.vlog.writer.content_dirty);
@@ -1125,7 +1226,8 @@ test "full-value WAL: acknowledged mixed batch survives loss of unsynced VLog by
         try db.put("deleted", "before");
         try writeBatch(&db, &ops);
         try std.testing.expectEqual(@as(u64, 5), db.durable_seq.load(.acquire));
-        try std.testing.expect(db.vlog.writer.content_dirty);
+        try std.testing.expectEqual(@as(u64, 0), db.vlog.writer.size);
+        try std.testing.expectEqual(@as(u32, 0), db.vlog.replayable.count());
 
         // Explicit power-loss model: discard every unsynced VLog byte while
         // retaining the successfully synced WAL. A kill alone cannot model this.
@@ -1144,6 +1246,9 @@ test "full-value WAL: acknowledged mixed batch survives loss of unsynced VLog by
     });
     defer reopened.deinit();
     try expectBatch(&reopened, &ops);
+    try reopened.flush();
+    try reopened.collectGarbage();
+    try expectBatch(&reopened, &ops);
 }
 
 test "full-value WAL: durable watermark never bypasses VLog publication barriers" {
@@ -1160,7 +1265,18 @@ test "full-value WAL: durable watermark never bypasses VLog publication barriers
         });
         defer db.deinit();
         const value: [4096]u8 = @splat('b');
+        // Preserve coverage of barriers for historical pointer-backed WALs.
+        const historical = try std.testing.allocator.alloc(u8, replay.replay_buf_len + 1);
+        defer std.testing.allocator.free(historical);
+        @memset(historical, 'h');
+        try db.put("historical-pointer", historical);
+        db.worker.waitIdle();
+        db.write_mutex.lockUncancelable(io);
+        _ = try file_ids.appendVlogLocked(&db, 1, 0, "unsynced-tail", &value, crc.crc32(&value));
+        db.write_mutex.unlock(io);
         try db.put("durable", &value);
+        try std.testing.expect(db.vlog.writer.content_dirty);
+        try std.testing.expect(db.vlog.replayable.count() != 0);
         const wal_end = db.wal.end;
         const manifest_len = try db.manifest_writer.file.length(io.backend);
         var wal_name_buf: [32]u8 = undefined;

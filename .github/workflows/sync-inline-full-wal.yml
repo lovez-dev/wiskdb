@@ -1,0 +1,78 @@
+name: Sync full-value WAL inline validation
+
+on:
+  push:
+    branches: [perf/sync-inline-full-wal]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: sync-inline-full-wal-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  verify:
+    name: ${{ matrix.platform }} (${{ matrix.optimize }})
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 30
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - platform: linux-x64
+            runner: ubuntu-24.04
+            optimize: debug
+          - platform: linux-x64-safe
+            runner: ubuntu-24.04
+            optimize: safe
+          - platform: linux-arm64
+            runner: ubuntu-24.04-arm
+            optimize: debug
+          - platform: macos-arm64
+            runner: macos-15
+            optimize: debug
+          - platform: windows-x64
+            runner: windows-2025
+            optimize: debug
+          - platform: windows-x64-safe
+            runner: windows-2025
+            optimize: safe
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+      - uses: mlugg/setup-zig@d1434d08867e3ee9daa34448df10607b98908d29 # v2
+        with:
+          version: 0.17.1
+      - name: Record exact source identity
+        run: |
+          mkdir -p out/sync-inline-full-wal
+          git rev-parse HEAD > out/sync-inline-full-wal/commit.txt
+          git status --porcelain > out/sync-inline-full-wal/worktree.txt
+          sha256sum src/write.zig > out/sync-inline-full-wal/source-before.sha256
+          zig version > out/sync-inline-full-wal/zig-version.txt
+        shell: bash
+      - name: Format, test, and build examples
+        run: zig build fmt test examples -j2 -Doptimize=${{ matrix.optimize }} --summary all
+        shell: bash
+      - name: Benchmark self-tests and Fast build without timing
+        if: matrix.optimize == 'safe'
+        run: |
+          zig build test-bench -j2 -Doptimize=safe --summary all
+          zig build bench -j2 -Doptimize=fast --summary all
+        shell: bash
+      - name: Verify source remained unchanged
+        if: always()
+        run: |
+          sha256sum src/write.zig > out/sync-inline-full-wal/source-after.sha256
+          diff -u out/sync-inline-full-wal/source-before.sha256 out/sync-inline-full-wal/source-after.sha256
+          git diff --check
+        shell: bash
+      - name: Retain validation evidence
+        if: always()
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        with:
+          name: sync-inline-full-wal-${{ matrix.platform }}-${{ matrix.optimize }}-${{ github.sha }}
+          path: out/sync-inline-full-wal/
+          retention-days: 14
+          if-no-files-found: error
