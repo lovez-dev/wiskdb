@@ -94,15 +94,35 @@ const Reporter = struct {
 };
 
 // BEGIN WRITE PROFILE MARKERS
-// Bracket original stages without changing their timers; correlate perf and strace clocks.
+// Bracket measured stages and a supplemental hot-miss pass without changing benchmark timers.
 noinline fn writeProfileMarker(stage: []const u8, boundary: []const u8) void {
     var monotonic: std.os.linux.timespec = undefined;
     var realtime: std.os.linux.timespec = undefined;
     _ = std.os.linux.clock_gettime(.MONOTONIC, &monotonic);
     _ = std.os.linux.clock_gettime(.REALTIME, &realtime);
+    const monotonic_sec: u64 = @intCast(monotonic.sec);
+    const monotonic_nsec: u64 = @intCast(monotonic.nsec);
+    const realtime_sec: u64 = @intCast(realtime.sec);
+    const realtime_nsec: u64 = @intCast(realtime.nsec);
     std.debug.print("WRITE_PROFILE {s} {s} {d}.{d:0>9} {d}.{d:0>9}\n", .{
-        stage, boundary, monotonic.sec, monotonic.nsec, realtime.sec, realtime.nsec,
+        stage, boundary, monotonic_sec, monotonic_nsec, realtime_sec, realtime_nsec,
     });
+}
+
+noinline fn profileMissingReads(
+    db: *kv.Db,
+    allocator: std.mem.Allocator,
+    data: Dataset,
+    repetitions: usize,
+) !void {
+    for (0..repetitions) |_| {
+        for (data.count..data.count * 2) |id| {
+            if (try db.get(&data.keys[id])) |unexpected| {
+                allocator.free(unexpected);
+                return error.UnexpectedKey;
+            }
+        }
+    }
 }
 // END WRITE PROFILE MARKERS
 
@@ -290,6 +310,9 @@ pub fn main(init: std.process.Init) !void {
     db = try kv.openPath(allocator, io, path, options);
     opened = true;
     try verify(&db, allocator, data, .final);
+    writeProfileMarker("readmissing_probe", "start");
+    try profileMissingReads(&db, allocator, data, 16_777_216 / count);
+    writeProfileMarker("readmissing_probe", "end");
     try db.close();
 }
 

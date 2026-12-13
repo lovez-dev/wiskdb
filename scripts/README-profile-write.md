@@ -15,12 +15,15 @@ a failed or malformed probe omits that event, records the reason in
 `optional-hardware-events.json` and the identity record, and retains raw probe output.
 Once admitted, a hardware event is required in every CPU pass; later loss is a failure.
 
-CPU capture stderr is checked separately from perf analysis stderr. Exactly fourteen
-complete, unique, ordered `WRITE_PROFILE` lines must pass the existing timestamp and
-stage validation. Only the precise `perf record` wakeup and captured-data summaries
-for that pass's raw data path are allowed beside those markers (at most once each).
-Other nonblank capture output makes collection incomplete. Commands use the C locale
-for stable CSV units and diagnostics. Raw CSV and complete original stderr files
+CPU capture stderr is checked separately from perf analysis stderr. Exactly sixteen
+complete, unique, ordered `WRITE_PROFILE` lines must pass strict timestamp and stage
+validation. The original seven workload windows keep their unamplified bounds; a separate
+`readmissing_probe` window performs 16,777,216 real absent-key lookups after final
+verification. The readmissing stacks use that probe, while sample counts also retain the
+original short window's count. Only the precise `perf record` wakeup and captured-data
+summaries for that pass's raw data path are allowed beside those markers (at most once
+each). Other nonblank capture output makes collection incomplete. Commands use the C
+locale for stable CSV units and diagnostics. Raw CSV and complete original stderr files
 remain unchanged; parsed counter summaries are additional evidence only.
 
 Privileged commands and syscall-tracing passes run below a dedicated root Linux child
@@ -66,8 +69,9 @@ a workflow that exists only on this non-default branch. Do not rely on manual di
 for the initial execution.
 
 The workflow first checks formatting, runs the original two Safe benchmark validation
-tests, and builds Fast. The diagnostic benchmark adds fourteen start/end markers and
-one timestamp helper. Removing exactly those additions restores the original benchmark
+tests, and builds Fast. The diagnostic benchmark adds sixteen marker lines, a timestamp
+helper, and a supplemental missing-read helper/pass after final verification. Removing the
+helper block, sixteen marker calls, and one probe call restores the original benchmark
 byte for byte. Replacing its path in `profile.build.zig` restores `build.zig` exactly.
 Production source, original benchmark, build configuration, harness, dependencies and
 formal performance workflow must remain identical to the baseline. Both source and
@@ -76,31 +80,36 @@ binary hashes are captured before and after collection.
 Three configurations execute strictly sequentially: sync/4096 operations/128B,
 sync/4096/4096B, and async/65536/4096B. Every configuration gets a distinct CPU-profile
 process and a distinct syscall-trace process, each retaining all original seven stages,
-full content verification, and final close/reopen verification. Each process uses a
-fresh exclusively created database on the runner workspace filesystem and CPU0; an
-unavailable CPU0 is an explicit failure. No warm repetitions or reduced datasets are
-substituted. Process commands, exits and wall/monotonic boundaries are retained.
+full content verification, and final close/reopen verification. After final verification,
+each process performs a separately marked 16,777,216 absent-key lookup probe. It is outside
+all original workload timers and leaves the seven reported benchmark rows unchanged. Each
+process uses a fresh exclusively created database on the runner workspace filesystem and
+CPU0; an unavailable CPU0 is an explicit failure. No warm repetitions or reduced datasets
+replace the original seven stages. Process commands, exits and wall/monotonic boundaries
+are retained.
 
-CPU passes collect user and kernel `cpu-clock` samples with DWARF stacks and
-CLOCK_MONOTONIC windows for every stage. Whole-process perf counters include faults,
-context switches and migrations; hardware counters are included only when available,
-with unsuccessful probes retained. CPU samples exclude blocked waits. Phase reports
-include raw stacks, self attribution, source-line attribution and inclusive callgraphs.
-Missing tools or restricted events remain explicit failure evidence, never zero samples
-presented as a successful measurement.
+CPU passes collect user and kernel `cpu-clock` samples with DWARF stacks, recorded CPU
+attributes, and CLOCK_MONOTONIC windows for every stage. The original one-pass readmissing
+window is retained separately; its phase report uses samples from the appended repeated
+hot-miss probe because the original 4096-operation window is shorter than the sample period.
+Whole-process perf counters include faults, context switches and migrations; hardware
+counters are included only when available, with unsuccessful probes retained. CPU samples
+exclude blocked waits. Phase reports include raw stacks, self attribution, source-line
+attribution and inclusive callgraphs. Missing tools or restricted events remain explicit
+failure evidence, never zero samples presented as a successful measurement.
 
 Independent `strace -f -ttt -T -yy` passes collect positional writes, file syncs,
 truncation/allocation and file descriptor open/close/dup/fcntl lifecycles. Realtime
-markers correlate syscall entries to all seven stages, setup, post-fill close/reopen,
-interstage verification/preparation, and final validation/sync/close/reopen. Summaries
-report count, cumulative duration, maximum duration, errors and cross-boundary calls
-for each stage/file class/syscall. WAL and VLog paths are classified from decoded `-yy`
-arguments; unknown paths remain explicit. Raw unfinished/resumed lines are joined by
-TID. Raw compressed traces remain authoritative, including unparsed lines. Aggregated
-syscall time can exceed wall time across threads and includes substantial tracing
-overhead; it cannot be compared directly to untraced formal benchmark times. Final
-verification and close share a region because production benchmark operations remain
-unchanged apart from stage markers.
+markers correlate syscall entries to all seven stages and the supplemental missing-read probe.
+Setup, post-fill close/reopen, interstage validation/preparation, and final validation/sync/
+close/reopen remain separate regions. Summaries report count, cumulative duration, maximum
+duration, errors and cross-boundary calls for each phase/file class/syscall. WAL and VLog
+paths are classified from decoded `-yy` arguments; unknown paths remain explicit. Raw
+unfinished/resumed lines are joined by TID. Raw compressed traces remain authoritative,
+including unparsed lines. Aggregated syscall time can exceed wall time across threads and
+includes substantial tracing overhead; it cannot be compared directly to untraced formal
+benchmark times. The original seven timers and reported rows are unchanged; the supplemental
+probe and final verification occur outside them.
 
 Telemetry targets 100ms intervals and records actual timestamps; collection overhead
 can lengthen them. Required host data includes memory Dirty/Writeback counters, disk

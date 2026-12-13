@@ -21,7 +21,7 @@ OUT = Path("tmp/profile-write-2bcfe64-evidence")
 DIAGNOSTIC = Path("benchmarks/profile_write_2bcfe64.zig")
 BINARY = Path("zig-out/bin/wiskdb-bench").resolve()
 CONFIGS = (("sync", 4096, 128), ("sync", 4096, 4096), ("async", 65536, 4096))
-MARKER = re.compile(r"WRITE_PROFILE (\w+) (start|end) (\d+)\.\+?(\d+) (\d+)\.\+?(\d+)")
+MARKER = re.compile(r"WRITE_PROFILE (\w+) (start|end) (\d+)\.(\d{9}) (\d+)\.(\d{9})")
 SYSCALLS = (
     "pwrite64", "pwritev", "pwritev2", "fsync", "fdatasync", "ftruncate", "fallocate",
     "open", "openat", "openat2", "close", "dup", "dup2", "dup3", "fcntl",
@@ -408,10 +408,14 @@ def verify_source(label):
         b"", diagnostic, flags=re.S,
     )
     stripped, calls = re.subn(
-        rb'    writeProfileMarker\("\w+", "(?:start|end)"\);\n', b"", stripped,
+        rb'    writeProfileMarker("\w+", "(?:start|end)");\n', b"", stripped,
     )
-    if helpers != 1 or calls != 14 or stripped != original:
-        raise RuntimeError("Removing exactly fourteen markers must restore original bytes")
+    stripped, probes = re.subn(
+        rb"    try profileMissingReads\(&db, allocator, data, 16_777_216 / count\);\n",
+        b"", stripped,
+    )
+    if helpers != 1 or calls != 16 or probes != 1 or stripped != original:
+        raise RuntimeError("Removing diagnostic markers and miss probe must restore original bytes")
     build = Path("profile.build.zig").read_bytes().replace(
         b"benchmarks/profile_write_2bcfe64.zig", b"benchmarks/wiskdb.zig",
     )
@@ -526,6 +530,7 @@ def resources(label, stop, ready):
 def marker_windows(stderr):
     matches = MARKER.findall(stderr)
     expected = [(stage, boundary) for stage in WORKLOADS for boundary in ("start", "end")]
+    expected.extend(("readmissing_probe", boundary) for boundary in ("start", "end"))
     if [(match[0], match[1]) for match in matches] != expected:
         raise RuntimeError("Missing, duplicate or out-of-order stage markers")
     windows = {}
@@ -764,14 +769,28 @@ def perf_reports(label, data, windows, perf, failures):
     if re.search(r"\blost\b", script_errors, re.I):
         parse_errors.append("perf script reported sample loss on stderr; inspect raw evidence")
     failures.extend(f"{label}: {error}" for error in parse_errors)
+    profile_windows = dict(windows)
+    original_missing_window = profile_windows["readmissing"]
+    profile_windows["readmissing"] = profile_windows.pop("readmissing_probe")
     counts = {}
-    for stage, window in windows.items():
+    for stage, window in profile_windows.items():
         start_ns = window["start"]["monotonic_ns"]
         end_ns = window["end"]["monotonic_ns"]
         count = sum(start_ns <= stamp <= end_ns for stamp in samples)
+        minimum_samples = 50 if stage == "readmissing" else 1
+        profile_window = "readmissing_probe" if stage == "readmissing" else stage
         counts[stage] = {"samples": count, "lost_samples_whole_pass": lost,
-                         "complete": not code and not parse_errors and count > 0 and lost == 0}
-        if not counts[stage]["complete"]:
+                         "profile_window": profile_window,
+                         "complete": not code and not parse_errors and
+                                     count >= minimum_samples and lost == 0}
+        if stage == "readmissing":
+            original_start = original_missing_window["start"]["monotonic_ns"]
+            original_end = original_missing_window["end"]["monotonic_ns"]
+            counts[stage]["original_benchmark_window_samples"] = sum(
+                original_start <= stamp <= original_end for stamp in samples)
+        if count < minimum_samples:
+            failures.append(f"{label}-{stage}: fewer than {minimum_samples} CPU samples")
+        elif code or parse_errors or lost:
             failures.append(f"{label}-{stage}: missing, lost or unparseable CPU samples")
         interval = f"{Decimal(start_ns) / 10**9:.9f},{Decimal(end_ns) / 10**9:.9f}"
         common = ["report", "-f", "--stdio", "--inline", "--time", interval,
@@ -892,11 +911,14 @@ def collect_profiles():
         "binary_sha256": digest(BINARY), "cpu": 0, "allowed_affinity": allowed,
         "configs": CONFIGS, "events": events, "run_id": os.environ["GITHUB_RUN_ID"],
         "optional_hardware_events": optional_events,
-        "scope": "Independent CPU and syscall processes; original seven stages and datasets",
-        "limits": "Not acceptance. CPU samples exclude blocked waits; perf/strace/100ms "
-                  "telemetry alter execution. Syscall durations are summed across threads "
-                  "and can exceed wall time; marker windows include Reporter emission. "
-                  "Live API snapshots poll every 30s; final history audit also rejects shorter foreign runs.",
+        "scope": "Original seven stages plus separately marked missing-read sampling after final verification",
+        "missing_read_sample": {"operations": 16_777_216, "window": "readmissing_probe"},
+        "limits": "Not acceptance. Original benchmark stage times and output remain unchanged; "
+                  "the supplemental sample is repeated hot-key-path work, not the single-pass "
+                  "stage timing. CPU samples exclude blocked waits; perf/strace/100ms telemetry "
+                  "alter execution. Syscall durations are summed across threads and can exceed "
+                  "wall time; marker windows include Reporter emission. Live API snapshots poll "
+                  "every 30s; final history audit also rejects shorter foreign runs.",
     })
     run("binary-build-id", ["readelf", "-n", str(BINARY)], required=False)
     run("disassembly", ["objdump", "-d", "-l", "--demangle", str(BINARY)], required=False)
@@ -916,7 +938,7 @@ def collect_profiles():
                 if not perf:
                     failures.append(label + ": perf unavailable")
                     continue
-                command = ["sudo", "-n", perf, "record", "--clockid", "mono",
+                command = ["sudo", "-n", perf, "record", "--clockid", "mono", "--sample-cpu",
                            "-e", "cpu-clock", "-F", "3999", "--call-graph", "dwarf,8192",
                            "-o", str(data), "--", perf, "stat", "-x,", "-e", ",".join(events),
                            "-o", str(OUT / (label + "-stat.csv")), "--",
