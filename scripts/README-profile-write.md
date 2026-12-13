@@ -18,7 +18,8 @@ Once admitted, a hardware event is required in every CPU pass; later loss is a f
 CPU capture stderr is checked separately from perf analysis stderr. Exactly sixteen
 complete, unique, ordered `WRITE_PROFILE` lines must pass strict timestamp and stage
 validation. The original seven workload windows keep their unamplified bounds; a separate
-`readmissing_probe` window performs 16,777,216 real absent-key lookups after final
+`readmissing_probe` performs 16,777,216 lookups using prebuilt keys outside the workload
+range after final
 verification. The readmissing stacks use that probe, while sample counts also retain the
 original short window's count. Only the precise `perf record` wakeup and captured-data
 summaries for that pass's raw data path are allowed beside those markers (at most once

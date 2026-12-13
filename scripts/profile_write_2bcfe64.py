@@ -408,13 +408,17 @@ def verify_source(label):
         b"", diagnostic, flags=re.S,
     )
     stripped, calls = re.subn(
-        rb'    writeProfileMarker("\w+", "(?:start|end)");\n', b"", stripped,
+        rb'    writeProfileMarker\("\w+", "(?:start|end)"\);\n', b"", stripped,
+    )
+    stripped, preparations = re.subn(
+        rb"    const missing_keys = try profileMissingKeys\(allocator, count\);\n"
+        rb"    defer allocator.free\(missing_keys\);\n", b"", stripped,
     )
     stripped, probes = re.subn(
-        rb"    try profileMissingReads\(&db, allocator, data, 16_777_216 / count\);\n",
+        rb"    try profileMissingReads\(&db, allocator, missing_keys, 16_777_216 / count\);\n",
         b"", stripped,
     )
-    if helpers != 1 or calls != 16 or probes != 1 or stripped != original:
+    if helpers != 1 or calls != 16 or preparations != 1 or probes != 1 or stripped != original:
         raise RuntimeError("Removing diagnostic markers and miss probe must restore original bytes")
     build = Path("profile.build.zig").read_bytes().replace(
         b"benchmarks/profile_write_2bcfe64.zig", b"benchmarks/wiskdb.zig",

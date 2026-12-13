@@ -109,15 +109,30 @@ noinline fn writeProfileMarker(stage: []const u8, boundary: []const u8) void {
     });
 }
 
+fn profileMissingKeys(
+    allocator: std.mem.Allocator,
+    count: usize,
+) ![][16]u8 {
+    const keys = try allocator.alloc([16]u8, count);
+    errdefer allocator.free(keys);
+    const first_id = try std.math.mul(usize, count, 2);
+    for (keys, 0..) |*key, offset| {
+        key.* = @splat(0);
+        const key_id = try std.math.add(usize, first_id, offset);
+        std.mem.writeInt(u64, key[0..8], @intCast(key_id), .big);
+    }
+    return keys;
+}
+
 noinline fn profileMissingReads(
     db: *kv.Db,
     allocator: std.mem.Allocator,
-    data: Dataset,
+    keys: [][16]u8,
     repetitions: usize,
 ) !void {
     for (0..repetitions) |_| {
-        for (data.count..data.count * 2) |id| {
-            if (try db.get(&data.keys[id])) |unexpected| {
+        for (keys) |*key| {
+            if (try db.get(key)) |unexpected| {
                 allocator.free(unexpected);
                 return error.UnexpectedKey;
             }
@@ -310,8 +325,10 @@ pub fn main(init: std.process.Init) !void {
     db = try kv.openPath(allocator, io, path, options);
     opened = true;
     try verify(&db, allocator, data, .final);
+    const missing_keys = try profileMissingKeys(allocator, count);
+    defer allocator.free(missing_keys);
     writeProfileMarker("readmissing_probe", "start");
-    try profileMissingReads(&db, allocator, data, 16_777_216 / count);
+    try profileMissingReads(&db, allocator, missing_keys, 16_777_216 / count);
     writeProfileMarker("readmissing_probe", "end");
     try db.close();
 }
