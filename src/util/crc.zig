@@ -54,9 +54,27 @@ pub fn crc32(bytes: []const u8) u32 {
     return ~updateState(0xffffffff, bytes);
 }
 
+// Advancing a CRC is linear over GF(2). For the common 4 KiB shift, split the
+// operator into four byte contributions so a combine needs no per-bit loop.
+const shift_4k = blk: {
+    @setEvalBranchQuota(2000000);
+    var shifted: [4][256]u32 = undefined;
+    for (0..4) |lane| {
+        for (0..256) |byte| {
+            const vector = @as(u32, @intCast(byte)) << @intCast(lane * 8);
+            shifted[lane][byte] = matrixTimes(&zero_byte_powers[12], vector);
+        }
+    }
+    break :blk shifted;
+};
+
 /// Combine finalized IEEE CRCs for adjacent byte strings without rereading
 /// either input. `len_b` is the length, in bytes, of the second string.
 pub fn combine(crc_a: u32, crc_b: u32, len_b: u64) u32 {
+    if (len_b == 4096) {
+        return shift_4k[0][crc_a & 255] ^ shift_4k[1][(crc_a >> 8) & 255] ^
+            shift_4k[2][(crc_a >> 16) & 255] ^ shift_4k[3][crc_a >> 24] ^ crc_b;
+    }
     var len = len_b;
     var combined = crc_a;
     var power: usize = 0;
@@ -227,6 +245,18 @@ test "CRC large-payload threshold preserves streaming and unaligned inputs" {
             stream.update(input[0 .. len - 1]);
             stream.update(input[len - 1 ..]);
             try std.testing.expectEqual(expected, stream.final());
+        }
+    }
+}
+
+test "CRC 4 KiB shift matches the full matrix for every byte contribution" {
+    const suffix: [4096]u8 = @splat(0xa5);
+    const right = crc32(&suffix);
+    for (0..4) |lane| {
+        for (0..256) |byte| {
+            const left = @as(u32, @intCast(byte)) << @intCast(lane * 8);
+            const expected = matrixTimes(&zero_byte_powers[12], left) ^ right;
+            try std.testing.expectEqual(expected, combine(left, right, suffix.len));
         }
     }
 }

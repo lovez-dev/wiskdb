@@ -54,7 +54,13 @@ pub const Writer = struct {
         return dir.createFile(io.backend, name, .{ .read = true, .exclusive = true });
     }
 
-    pub const Record = struct { seq: u64, key: []const u8, value: []const u8 };
+    pub const Record = struct {
+        seq: u64,
+        key: []const u8,
+        value: []const u8,
+        /// If supplied, this must checksum the unchanged value bytes.
+        value_crc: ?u32 = null,
+    };
 
     /// Reuse the precomputed payload CRC for 4 KiB records and streaming-sized values.
     /// Other buffered records are cheaper to checksum in one direct scan.
@@ -109,7 +115,10 @@ pub const Writer = struct {
             );
             @memcpy(buffer[pos + entry.header_len .. key_end], r.key);
             @memcpy(buffer[key_end..value_end], r.value);
-            coding.putU32(buffer[value_end..][0..entry.crc_len], entry.entryCrc(r.key, r.value));
+            coding.putU32(
+                buffer[value_end..][0..entry.crc_len],
+                recordCrc(r.key, r.value, r.value_crc),
+            );
             @memset(buffer[value_end + entry.crc_len .. end], 0);
             pos = end;
         }
@@ -387,6 +396,55 @@ test "writer: reused value checksums preserve entry bytes across size boundaries
     try std.testing.expectEqualSlices(u8, stream_before, stream_after);
     try std.testing.expect(plain.file_id > 101);
     try std.testing.expectEqual(plain.file_id - 101, reused.file_id - 201);
+}
+
+test "writer: grouped supplied and absent checksums preserve individual record bytes" {
+    const allocator = std.testing.allocator;
+    const io = Io{ .backend = std.testing.io };
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var grouped = try Writer.create(tmp.dir, io, 301, 1024 * 1024);
+    defer grouped.close(io);
+    var plain = try Writer.create(tmp.dir, io, 302, 1024 * 1024);
+    defer plain.close(io);
+
+    var value: [8193]u8 = undefined;
+    for (&value, 0..) |*byte, index| {
+        byte.* = @truncate(index *% 37 +% (index >> 5));
+    }
+    var records: [8]Writer.Record = undefined;
+    for ([_]usize{ 4096, 4097, 8192, 8193 }, 0..) |len, index| {
+        for (0..2) |variant| {
+            records[index * 2 + variant] = .{
+                .seq = index * 2 + variant + 1,
+                .key = "group\x00key",
+                .value = value[0..len],
+                .value_crc = if (variant == 0) crc.crc32(value[0..len]) else null,
+            };
+        }
+    }
+    var pointers: [records.len]Pointer = undefined;
+    try std.testing.expect(try grouped.appendGroup(io, &records, &pointers));
+    for (records, pointers) |record, pointer| {
+        const expected = try plain.append(
+            io,
+            record.seq,
+            0,
+            record.key,
+            record.value,
+            null,
+        );
+        try std.testing.expectEqual(expected.offset, pointer.offset);
+        try std.testing.expectEqual(grouped.file_id, pointer.file_id);
+    }
+
+    const expected = try allocator.alloc(u8, @intCast(plain.size));
+    defer allocator.free(expected);
+    const actual = try allocator.alloc(u8, @intCast(grouped.size));
+    defer allocator.free(actual);
+    try disk.preadAll(plain.file, io, expected, 0);
+    try disk.preadAll(grouped.file, io, actual, 0);
+    try std.testing.expectEqualSlices(u8, expected, actual);
 }
 
 test "writer: grouped records match individual encoding and reject without changes" {
