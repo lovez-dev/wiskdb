@@ -5,6 +5,24 @@ unknown output, nonzero exits, malformed reports, lost events and zero-sample st
 mark collection incomplete. Per-stage counts retain a conservative whole-pass lost
 count. Raw perf data and stacks remain authoritative.
 
+Every CPU pass also validates the whole-process `perf stat -x,` CSV: each configured
+counter must occur exactly once with a finite nonnegative numeric count, a positive
+runtime and a running percentage in (0, 100]. Missing or empty files, malformed rows,
+unknown or duplicate events, `<not counted>`, `<not supported>` and invalid metric
+columns make collection incomplete. The four software counters are required.
+`cycles` and `instructions` are optional only during the separate capability probes:
+a failed or malformed probe omits that event, records the reason in
+`optional-hardware-events.json` and the identity record, and retains raw probe output.
+Once admitted, a hardware event is required in every CPU pass; later loss is a failure.
+
+CPU capture stderr is checked separately from perf analysis stderr. Exactly fourteen
+complete, unique, ordered `WRITE_PROFILE` lines must pass the existing timestamp and
+stage validation. Only the precise `perf record` wakeup and captured-data summaries
+for that pass's raw data path are allowed beside those markers (at most once each).
+Other nonblank capture output makes collection incomplete. Commands use the C locale
+for stable CSV units and diagnostics. Raw CSV and complete original stderr files
+remain unchanged; parsed counter summaries are additional evidence only.
+
 Privileged commands and syscall-tracing passes run below a dedicated root Linux child
 subreaper. It signals only its own children through PID handles, adopts regrouped
 orphans, and records closure only after waitpid proves no descendants remain. Missing
@@ -13,7 +31,8 @@ artifacts-ready and upload. Forced runner termination or SIGKILL can therefore l
 partial evidence unavailable; the workflow never claims those files are closed.
 
 After cleanup, only the six exact perf data/stat paths configured for the three CPU
-passes are normalized for reading. Hash/read/permission failures are explicit manifest
+passes and the two optional hardware-probe CSV paths are normalized for reading.
+Hash/read/permission failures are explicit manifest
 entries and make the result incomplete. Readable partial evidence is copied into a
 separate upload tree; inaccessible originals stay on the runner and are not silently
 counted as retained raw data. Disk exhaustion or inability to write the final result

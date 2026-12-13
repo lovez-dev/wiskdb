@@ -1,5 +1,6 @@
 """Write-stage diagnostics only; never use these timings for performance acceptance."""
 import argparse
+import csv
 from decimal import Decimal
 import gzip
 import hashlib
@@ -42,7 +43,7 @@ RAW_PRIVILEGED = tuple(
     OUT / f"{durability}-{count}-{size}-cpu{suffix}"
     for durability, count, size in CONFIGS
     for suffix in (".perf.data", "-stat.csv")
-)
+) + tuple(OUT / f"probe-{event}-stat.csv" for event in ("cycles", "instructions"))
 
 class DiagnosticCancelled(BaseException):
     pass
@@ -371,7 +372,8 @@ def run(label, command, timeout=1800, required=True):
     try:
         with (OUT / (label + ".stdout")).open("w") as stdout:
             with (OUT / (label + ".stderr")).open("w") as stderr:
-                process = start_owned(command, stdout=stdout, stderr=stderr)
+                process = start_owned(command, stdout=stdout, stderr=stderr,
+                                      env={**os.environ, "LC_ALL": "C"})
                 try:
                     code = process.wait(timeout=timeout)
                 finally:
@@ -538,6 +540,83 @@ def marker_windows(stderr):
     return windows
 
 
+def perf_number(value, context):
+    if not re.fullmatch(r"[0-9]+(?:\.[0-9]+)?(?:[eE][+-]?[0-9]+)?", value):
+        raise RuntimeError(f"{context}: invalid numeric counter {value!r}")
+    number = Decimal(value)
+    if not number.is_finite() or number < 0:
+        raise RuntimeError(f"{context}: nonfinite or negative counter")
+    return number
+
+
+def verify_perf_stat(path, events):
+    """Validate whole-pass perf stat -x, output; interval/aggregate layouts are not used."""
+    if not path.is_file() or not path.stat().st_size:
+        raise RuntimeError(f"{path}: missing or empty perf stat output")
+    counters = {}
+    with path.open(newline="") as source:
+        for row in csv.reader(source, strict=True):
+            if not row or (len(row) == 1 and not row[0].strip()):
+                continue
+            if row[0].startswith("#"):
+                if len(row) != 1 or not row[0].startswith("# started on "):
+                    raise RuntimeError(f"{path}: unexpected perf stat comment {row!r}")
+                continue
+            # perf emits five base columns and optionally a metric value/unit pair.
+            # Empty unit columns are significant, including on <not counted> rows.
+            if len(row) not in (5, 7):
+                raise RuntimeError(f"{path}: malformed perf stat CSV {row!r}")
+            value, unit, event, runtime, percentage = (field.strip() for field in row[:5])
+            if event not in events or event in counters:
+                raise RuntimeError(f"{path}: unexpected or duplicate event {event!r}")
+            count = perf_number(value, event)
+            running_ns = perf_number(runtime, event + " runtime")
+            running_percent = perf_number(percentage, event + " running percentage")
+            if running_ns <= 0 or not 0 < running_percent <= 100:
+                raise RuntimeError(f"{path}: event was not counted: {event}")
+            if event == "task-clock":
+                if unit != "msec" or count <= 0:
+                    raise RuntimeError(f"{path}: invalid task-clock value/unit")
+            elif unit or count != count.to_integral_value():
+                raise RuntimeError(f"{path}: invalid integer event value/unit for {event}")
+            if len(row) == 7:
+                metric, metric_unit = (field.strip() for field in row[5:])
+                if bool(metric) != bool(metric_unit):
+                    raise RuntimeError(f"{path}: incomplete metric columns for {event}")
+                if metric:
+                    perf_number(metric, event + " metric")
+            counters[event] = {"value": value, "unit": unit, "runtime_ns": runtime,
+                               "running_percent": percentage}
+    if set(counters) != set(events):
+        raise RuntimeError(f"{path}: missing events {sorted(set(events) - set(counters))!r}")
+    return counters
+
+
+def verify_cpu_stderr(label):
+    """Accept complete marker lines and only the pinned perf record success summaries."""
+    markers = []
+    summaries = set()
+    data_path = re.escape(str(OUT / (label + ".perf.data")))
+    patterns = (
+        r"\[ perf record: Woken up [0-9]+ times to write data \]",
+        r"\[ perf record: Captured and wrote [0-9]+(?:\.[0-9]+)? MB " + data_path +
+        r" \([0-9]+ samples\) \]",
+    )
+    for line in (OUT / (label + ".stderr")).read_text().splitlines():
+        if MARKER.fullmatch(line):
+            markers.append(line)
+            continue
+        if not line.strip():
+            continue
+        summary = next((index for index, pattern in enumerate(patterns)
+                        if re.fullmatch(pattern, line)), None)
+        if summary is None or summary in summaries:
+            raise RuntimeError(f"{label}: unexpected CPU capture stderr: {line!r}")
+        summaries.add(summary)
+    # Validate marker order and uniqueness independently of diagnostic stderr lines.
+    return marker_windows("\n".join(markers))
+
+
 def verify_output(label, count, size):
     rows = [json.loads(line) for line in (OUT / (label + ".stdout")).read_text().splitlines()]
     expected = expected_rows(count, size)
@@ -549,7 +628,10 @@ def verify_output(label, count, size):
                 row["operations"] != contract["operations"] or
                 row["checksum"] != contract["checksum"]):
             raise RuntimeError("Benchmark content/operations/checksum validation failed")
-    windows = marker_windows((OUT / (label + ".stderr")).read_text())
+    if label.endswith("-cpu"):
+        windows = verify_cpu_stderr(label)
+    else:
+        windows = marker_windows((OUT / (label + ".stderr")).read_text())
     save(label + "-windows.json", windows)
     return windows
 
@@ -774,19 +856,42 @@ def collect_profiles():
     if not perf:
         raise RuntimeError("perf not installed; raw evidence retained")
     events = ["task-clock", "context-switches", "cpu-migrations", "page-faults"]
-    if perf:
-        run("perf-version", [perf, "version"], required=False)
-        for event in ("cycles", "instructions"):
-            name = "probe-" + event
-            code = run(name, ["sudo", "-n", perf, "stat", "-e", event, "--", "true"],
-                       required=False)
-            if code == 0 and "<not" not in (OUT / (name + ".stderr")).read_text():
-                events.append(event)
+    optional_events = {}
+    run("perf-version", [perf, "version"], required=False)
+    for event in ("cycles", "instructions"):
+        name = "probe-" + event
+        stat_path = OUT / (name + "-stat.csv")
+        code = run(name, ["sudo", "-n", perf, "stat", "-x,", "-e", event,
+                          "-o", str(stat_path), "--", "true"], required=False)
+        if stat_path.exists():
+            readable = run(name + "-readable", ["sudo", "-n", "chmod", "a+r", "--",
+                                               str(stat_path)], required=False)
+        else:
+            readable = 1
+        # Probes have no benchmark markers or perf record summaries on stderr.
+        try:
+            if code:
+                raise RuntimeError(f"Probe exit {code}")
+            if readable:
+                raise RuntimeError("Hardware counter probe CSV is missing or unreadable")
+            if (OUT / (name + ".stderr")).read_text().strip():
+                raise RuntimeError("Unexpected hardware counter probe stderr")
+            counters = verify_perf_stat(stat_path, [event])
+        except Exception as error:
+            optional_events[event] = {"included": False, "reason": repr(error),
+                                      "returncode": code, "stat_file": str(stat_path),
+                                      "stderr_file": name + ".stderr"}
+        else:
+            events.append(event)
+            optional_events[event] = {"included": True, "counters": counters,
+                                      "stat_file": str(stat_path)}
+    save("optional-hardware-events.json", optional_events)
     save("identity.json", {
         "source_base": BASE, "head": capture_output(
             ["git", "rev-parse", "HEAD"], text=True).strip(),
         "binary_sha256": digest(BINARY), "cpu": 0, "allowed_affinity": allowed,
         "configs": CONFIGS, "events": events, "run_id": os.environ["GITHUB_RUN_ID"],
+        "optional_hardware_events": optional_events,
         "scope": "Independent CPU and syscall processes; original seven stages and datasets",
         "limits": "Not acceptance. CPU samples exclude blocked waits; perf/strace/100ms "
                   "telemetry alter execution. Syscall durations are summed across threads "
@@ -844,10 +949,13 @@ def collect_profiles():
                 verify_resources(label, telemetry_errors)
             except Exception as error:
                 failures.append(f"{label}: {error}")
-            if kind == "cpu" and data.exists():
-                if run(label + "-readable", ["sudo", "-n", "chmod", "a+r", str(data)],
-                       required=False):
-                    failures.append(label + ": cannot make raw perf data readable")
+            if kind == "cpu":
+                for raw_path in (data, OUT / (label + "-stat.csv")):
+                    if raw_path.exists() and run(
+                        label + "-readable-" + raw_path.name,
+                        ["sudo", "-n", "chmod", "a+r", "--", str(raw_path)], required=False,
+                    ):
+                        failures.append(label + ": cannot make raw CPU output readable")
             guard_once()
             if code:
                 failures.append(f"{label}: exit {code}")
@@ -855,6 +963,8 @@ def collect_profiles():
             try:
                 windows = verify_output(label, count, size)
                 if kind == "cpu":
+                    counters = verify_perf_stat(OUT / (label + "-stat.csv"), events)
+                    save(label + "-stat-validation.json", {"events": counters})
                     perf_reports(label, data, windows, perf, failures)
                 else:
                     trace_summary(label, trace, windows)
