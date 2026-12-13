@@ -1,0 +1,81 @@
+name: Cache insertion probe exact-base seven-pair A/B
+
+on:
+  push:
+    branches: [perf/cache-insert-ab]
+
+permissions:
+  contents: read
+  actions: read
+
+concurrency:
+  group: exclusive-performance-diagnostic
+  cancel-in-progress: false
+
+env:
+  GH_TOKEN: ${{ github.token }}
+
+jobs:
+  diagnostic:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 90
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
+        with:
+          fetch-depth: 0
+      - name: Require exact correctness and exclusive Actions
+        run: |
+          mkdir -p out/cache-insert-ab
+          gh run view 49067905245 --repo lovez-dev/wiskdb --json status,conclusion,headSha,jobs,url > out/cache-insert-ab/correctness-gate.json
+          python3 - <<'PY'
+          import json
+          import sys
+          from pathlib import Path
+          sys.path.insert(0, 'scripts')
+          from cache_insert_ab import assert_actions_exclusive
+          run = json.loads(Path('out/cache-insert-ab/correctness-gate.json').read_text())
+          expected = {'linux-x64 (debug)', 'linux-x64-safe (safe)', 'linux-arm64 (debug)', 'macos-arm64 (debug)', 'windows-x64 (debug)', 'windows-x64-safe (safe)'}
+          assert run['headSha'] == '9f28b8ca64307fb949265598be40907092b9d4fb'
+          assert run['status'] == 'completed' and run['conclusion'] == 'success'
+          assert {job['name'] for job in run['jobs']} == expected
+          assert all(job['status'] == 'completed' and job['conclusion'] == 'success' for job in run['jobs'])
+          assert_actions_exclusive()
+          PY
+      - uses: mlugg/setup-zig@d1434d08867e3ee9daa34448df10607b98908d29
+        with:
+          version: 0.17.1
+      - name: Build and self-test both exact production trees before timing
+        run: |
+          git worktree add ../cache-insert-base 2bcfe64db67582583b132ec81d1b8078533e5f46
+          git worktree add ../cache-insert-candidate 9f28b8ca64307fb949265598be40907092b9d4fb
+          git diff --exit-code 9f28b8ca64307fb949265598be40907092b9d4fb -- src build.zig build.zig.zon benchmarks scripts/benchmark.py
+          git diff --exit-code 2bcfe64db67582583b132ec81d1b8078533e5f46 -- benchmarks scripts/benchmark.py build.zig build.zig.zon
+          git diff 2bcfe64db67582583b132ec81d1b8078533e5f46 -- src > out/cache-insert-ab/source.diff
+          zig version > out/cache-insert-ab/zig-version.txt
+          cd ../cache-insert-candidate
+          zig build test-bench -Doptimize=safe -j2 --summary all > "$GITHUB_WORKSPACE/out/cache-insert-ab/candidate-selftest.log" 2>&1
+          zig build bench -Doptimize=fast -j2 --summary all > "$GITHUB_WORKSPACE/out/cache-insert-ab/candidate-build.log" 2>&1
+          cp zig-out/bin/wiskdb-bench "$GITHUB_WORKSPACE/out/cache-insert-ab/candidate"
+          cd ../cache-insert-base
+          zig build test-bench -Doptimize=safe -j2 --summary all > "$GITHUB_WORKSPACE/out/cache-insert-ab/baseline-selftest.log" 2>&1
+          zig build bench -Doptimize=fast -j2 --summary all > "$GITHUB_WORKSPACE/out/cache-insert-ab/baseline-build.log" 2>&1
+          cp zig-out/bin/wiskdb-bench "$GITHUB_WORKSPACE/out/cache-insert-ab/baseline"
+          cd "$GITHUB_WORKSPACE"
+          git show HEAD:scripts/cache_insert_ab.py > out/cache-insert-ab/harness.py
+          git show HEAD:.github/workflows/cache-insert-ab.yml > out/cache-insert-ab/workflow.yml
+      - name: Execute seven balanced pairs with Actions monitoring
+        run: python3 scripts/cache_insert_ab.py
+      - name: Publish diagnostic summary
+        if: always()
+        run: |
+          if [ -f out/cache-insert-ab/summary.md ]; then
+            cat out/cache-insert-ab/summary.md >> "$GITHUB_STEP_SUMMARY"
+          fi
+      - name: Preserve complete diagnostic evidence
+        if: always()
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
+        with:
+          name: cache-insert-ab-${{ github.sha }}
+          path: out/cache-insert-ab
+          retention-days: 14
+          if-no-files-found: error
