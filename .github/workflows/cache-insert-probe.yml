@@ -1,0 +1,85 @@
+name: Cache insertion probe validation
+
+on:
+  push:
+    branches: [perf/cache-insert-probe]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: cache-insert-probe-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  verify:
+    name: ${{ matrix.platform }} (${{ matrix.optimize }})
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 30
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - platform: linux-x64
+            runner: ubuntu-24.04
+            optimize: debug
+          - platform: linux-x64-safe
+            runner: ubuntu-24.04
+            optimize: safe
+          - platform: linux-arm64
+            runner: ubuntu-24.04-arm
+            optimize: debug
+          - platform: macos-arm64
+            runner: macos-15
+            optimize: debug
+          - platform: windows-x64
+            runner: windows-2025
+            optimize: debug
+          - platform: windows-x64-safe
+            runner: windows-2025
+            optimize: safe
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+      - uses: mlugg/setup-zig@d1434d08867e3ee9daa34448df10607b98908d29 # v2
+        with:
+          version: 0.17.1
+      - name: Record exact source identity
+        run: |
+          mkdir -p out/cache-insert-probe
+          git rev-parse HEAD > out/cache-insert-probe/commit.txt
+          git status --porcelain > out/cache-insert-probe/worktree.txt
+          sha256sum src/cache/block_cache.zig > out/cache-insert-probe/source-before.sha256
+          zig version > out/cache-insert-probe/zig-version.txt
+        shell: bash
+      - name: Format candidate sources remotely
+        run: |
+          zig fmt src/cache/block_cache.zig
+          git diff > out/cache-insert-probe/format.patch
+        shell: bash
+      - name: Format, test, and build examples
+        run: zig build fmt test examples -j2 -Doptimize=${{ matrix.optimize }} --summary all
+        shell: bash
+      - name: Benchmark self-tests and Fast build without timing
+        if: matrix.optimize == 'safe'
+        run: |
+          zig build test-bench -j2 -Doptimize=safe --summary all
+          zig build bench -j2 -Doptimize=fast --summary all
+        shell: bash
+      - name: Verify source remained unchanged
+        if: always()
+        run: |
+          sha256sum src/cache/block_cache.zig > out/cache-insert-probe/source-after.sha256
+          git diff --stat > out/cache-insert-probe/source-diff.txt
+          git diff --check
+          diff -u out/cache-insert-probe/source-before.sha256 out/cache-insert-probe/source-after.sha256
+          git diff --exit-code -- src build.zig build.zig.zon
+        shell: bash
+      - name: Retain validation evidence
+        if: always()
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        with:
+          name: cache-insert-probe-${{ matrix.platform }}-${{ matrix.optimize }}-${{ github.sha }}
+          path: out/cache-insert-probe/
+          retention-days: 14
+          if-no-files-found: error
