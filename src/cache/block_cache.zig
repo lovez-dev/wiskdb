@@ -1545,12 +1545,22 @@ pub const Shard = struct {
         defer self.destroyRetired(&retired);
         var guard = self.insert_profile.lock(&self.mutex, self.io);
         defer guard.unlock();
-        if (self.map.get(key)) |entry| {
+        // getOrPut grows before checking duplicates. At the growth boundary,
+        // preserve allocation-free lookup and the existing index capacity.
+        if (self.map.unmanaged.available == 0) {
+            if (self.map.get(key)) |entry| {
+                _ = entry.refs.fetchAdd(1, .monotonic);
+                return .{ .cache = self, .entry = entry };
+            }
+        }
+        const previous_capacity = self.map.capacity();
+        const slot = try self.map.getOrPut(key);
+        if (slot.found_existing) {
+            const entry = slot.value_ptr.*;
             _ = entry.refs.fetchAdd(1, .monotonic);
             return .{ .cache = self, .entry = entry };
         }
-        const previous_capacity = self.map.capacity();
-        try self.map.put(key, candidate);
+        slot.value_ptr.* = candidate;
         if (self.map.capacity() != previous_capacity) self.removals_since_rehash = 0;
         published = true;
         self.lru.prepend(&candidate.lru);
@@ -2586,6 +2596,47 @@ fn ownedWithFailures(allocator: std.mem.Allocator) !void {
 
 test "block cache: owned insertion consumes input through every cache allocation failure" {
     try std.testing.checkAllAllocationFailures(std.testing.allocator, ownedWithFailures, .{});
+}
+
+test "block cache: duplicate insertion at index growth boundary preserves accounting and LRU" {
+    var failing = std.testing.FailingAllocator.init(std.testing.allocator, .{});
+    var cache = Shard.init(failing.allocator(), Io{ .backend = std.testing.io }, 1024);
+    defer cache.deinit();
+
+    const key = Key{ .file_id = 7, .offset = 0 };
+    var first = try cache.insertCopy(key, "a");
+    const winner = first.entry;
+    first.release();
+    var offset: u64 = 1;
+    while (cache.map.unmanaged.available != 0) : (offset += 1) {
+        var other = try cache.insertCopy(.{ .file_id = 7, .offset = offset }, "b");
+        other.release();
+    }
+    const previous_capacity = cache.map.capacity();
+    const previous_count = cache.map.count();
+    const previous_stats = cache.stats();
+    const previous_removals = cache.removals_since_rehash;
+    const oldest = cache.lru.last;
+    const newest = cache.lru.first;
+    const previous_allocations = failing.allocations;
+    const previous_frees = failing.deallocations;
+
+    // Allow the candidate bytes and Entry, but reject an unnecessary map growth.
+    failing.fail_index = failing.alloc_index + 2;
+    var duplicate = try cache.insertCopy(key, "ignored");
+    defer duplicate.release();
+    try std.testing.expectEqual(winner, duplicate.entry);
+    try std.testing.expectEqualStrings("a", duplicate.bytes());
+    try std.testing.expectEqual(@as(usize, 1), winner.refs.load(.acquire));
+    try std.testing.expect(!failing.has_induced_failure);
+    try std.testing.expectEqual(previous_allocations + 2, failing.allocations);
+    try std.testing.expectEqual(previous_frees + 2, failing.deallocations);
+    try std.testing.expectEqual(previous_capacity, cache.map.capacity());
+    try std.testing.expectEqual(previous_count, cache.map.count());
+    try std.testing.expectEqual(previous_removals, cache.removals_since_rehash);
+    try std.testing.expectEqual(oldest, cache.lru.last);
+    try std.testing.expectEqual(newest, cache.lru.first);
+    try std.testing.expectEqualDeep(previous_stats, cache.stats());
 }
 
 test "block cache: concurrent duplicate insertions share one immutable entry" {
