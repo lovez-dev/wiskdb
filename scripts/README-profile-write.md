@@ -45,7 +45,7 @@ and manifest prevents readiness. No recursive permission changes are performed.
 Required host fields are stat, loadavg, meminfo, diskstats and all three pressure files.
 A live benchmark must be observed by exact executable path plus PID/start identity,
 with stat, command line, io and status. Required read failures and coverage gaps make
-the pass incomplete. PID disappearance/reuse/zombie races are recorded explicitly;
+the pass incomplete. PID disappearance/reuse/zombie and Linux PF_EXITING races are recorded explicitly;
 external-process permission/transience errors remain optional structured evidence.
 Short-lived external activity between snapshots cannot be excluded.
 WAL/VLog directories are classified separately from files, including directory fsync.

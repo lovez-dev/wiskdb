@@ -56,6 +56,23 @@ def process_start(pid):
         return None
 
 
+def process_is_live(fields):
+    # /proc stat starts here at field 3; flags is field 9. PF_EXITING can precede Z
+    # while exit_mm has already removed exe/cmdline and made io inaccessible.
+    return fields[0] not in ("Z", "X", "x") and not (int(fields[6]) & 0x00000004)
+
+
+def verify_process_lifecycle():
+    for state, flags, expected in (
+        ("R", 4194312, True), ("S", 4194312, True), ("t", 4194312, True),
+        ("R", 4194316, False), ("S", 4194316, False),
+        ("Z", 4194312, False), ("X", 4194312, False), ("x", 4194312, False),
+    ):
+        fields = [state, "0", "0", "0", "0", "0", str(flags)]
+        if process_is_live(fields) != expected:
+            raise RuntimeError(f"Incorrect process lifecycle classification: {state}, {flags}")
+
+
 def supervise(receipt, command):
     """Root subreaper: retain ownership even when sudo changes sessions or process groups."""
     import ctypes
@@ -393,6 +410,7 @@ def run(label, command, timeout=1800, required=True):
 
 
 def verify_source(label):
+    verify_process_lifecycle()
     protected = ["src", "build.zig", "build.zig.zon", "benchmarks/wiskdb.zig",
                  "scripts/benchmark.py", ".github/workflows/performance.yml"]
     run(label + "-production-diff", ["git", "diff", BASE, "--", *protected])
@@ -493,12 +511,14 @@ def resources(label, stop, ready):
                     try:
                         final_stat = (entry / "stat").read_text().rsplit(")", 1)[1].split()
                         final_start = final_stat[19]
+                        process["final_stat"] = final_stat
+                        process["exiting"] = not process_is_live(final_stat)
                         # A missing initial stat is a required-field failure, not evidence
                         # that a still-live target disappeared during collection.
                         reused = start is not None and final_start != start
                         if pid in targets and final_start != targets[pid]:
                             reused = True
-                        live = not reused and final_stat[0] != "Z"
+                        live = not reused and process_is_live(final_stat)
                     except (FileNotFoundError, ProcessLookupError):
                         live = False
                     except OSError as error:
